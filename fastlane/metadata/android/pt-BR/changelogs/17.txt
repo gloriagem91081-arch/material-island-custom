@@ -1,0 +1,2 @@
+- Brilho da lanterna: deslize para o lado na pílula para mudar (celulares com flash ajustável, como os Pixel).
+- Apps de corrida como a Lyft não ficam mais em "Chegando" durante a viagem.

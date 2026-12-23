@@ -1,0 +1,3 @@
+- Corrigido no Android 12 e 13: tocar na ilha, abrir apps ou usar os botões de chamada fechava a ilha.
+- Corrigido no Android 12 e 13: o bloco das Configurações rápidas podia parar a ilha.
+- Corrigido no Android 12: conectar fones Bluetooth podia parar a ilha.

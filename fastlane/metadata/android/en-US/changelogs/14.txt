@@ -1,0 +1,3 @@
+- Shizuku support: grant the extra permissions without a computer.
+- New switch to hide Android's notification icons.
+- Unblock restricted settings with Shizuku on Android 13+.

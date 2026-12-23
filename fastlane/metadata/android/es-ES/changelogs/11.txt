@@ -1,0 +1,2 @@
+- Icono de At a glance: los deslizamientos para cambiar de vista ya no se pierden.
+- Transformar: el icono de At a glance ya no tapa los iconos de estado mientras hay una actividad.

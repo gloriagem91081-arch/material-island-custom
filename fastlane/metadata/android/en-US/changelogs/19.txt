@@ -1,0 +1,1 @@
+- Mirror with a ring light: an optional shortcut on the camera opens the front camera in a card. The ring light turns its border warm white and the screen to full brightness. Nothing is recorded or saved.

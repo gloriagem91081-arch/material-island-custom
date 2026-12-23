@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Lo que describe a ESTE teléfono no viaja a otro: allí hay que volver a desbloquear los ajustes restringidos. -->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="sharedpref" path="shizuku.xml" />
+        <exclude domain="sharedpref" path="mirror.xml" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="sharedpref" path="shizuku.xml" />
+        <exclude domain="sharedpref" path="mirror.xml" />
+    </device-transfer>
+</data-extraction-rules>

@@ -1,0 +1,1 @@
+- Gestos de música na ilha pequena: deslize para a direita para a próxima música, para a esquerda para voltar ao início ou à anterior e para cima para pausar ou tocar.

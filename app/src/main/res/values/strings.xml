@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name" translatable="false">Material Island</string>
+    <string name="accessibility_label" translatable="false">Material Island</string>
+    <string name="accessibility_description">Draws the dynamic island around the camera. It only detects which app is in the foreground (to hide music while its app is open). It never reads screen content, and the island sends nothing to the internet.</string>
+    <string name="notification_label" translatable="false">Material Island</string>
+    <string name="tile_label">Island</string>
+</resources>

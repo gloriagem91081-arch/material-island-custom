@@ -1,0 +1,3 @@
+- Indicador de linterna: ve cuándo está encendida y apágala desde la isla.
+- Las llamadas perdidas se quedan en la isla con Devolver llamada.
+- Puntos de página y deslizar entre todas tus actividades.

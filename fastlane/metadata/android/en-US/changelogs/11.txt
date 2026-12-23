@@ -1,0 +1,2 @@
+- At a glance icon: swipes to switch views no longer get lost.
+- Morph: the At a glance icon no longer covers the status icons while an activity is shown.

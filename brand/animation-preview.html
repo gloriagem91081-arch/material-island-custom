@@ -1,0 +1,64 @@
+<!doctype html><html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Material Island · logo 3 animado</title>
+<style>
+:root{--ink:#111318;--bg:#F8F9FF;--card:#fff;--muted:#43474E;--pc:#D3E3FD;--p:#0B57D0;color-scheme:light dark}
+@media (prefers-color-scheme:dark){:root{--bg:#111318;--card:#1D2024;--muted:#C3C6CF}}
+body{margin:0;background:var(--bg);color:var(--ink);font-family:system-ui,sans-serif;display:grid;gap:20px;padding:24px;justify-items:center}
+@media (prefers-color-scheme:dark){body{color:#E2E2E9}}
+.stage{display:flex;flex-wrap:wrap;gap:20px;justify-content:center}
+.card{background:var(--card);border-radius:32px;padding:24px;display:grid;place-items:center;gap:10px}
+.card small{color:var(--muted);font-size:13px}
+.hero svg{width:min(360px,80vw);height:auto}
+.tile{background:var(--pc);border-radius:28px;width:120px;height:120px;display:grid;place-items:center}
+.dark{background:#111318;border-radius:50%;width:120px;height:120px;display:grid;place-items:center}
+.row{display:flex;gap:16px;align-items:center}
+button{height:48px;padding:0 24px;border-radius:24px;border:0;background:var(--p);color:#fff;font:inherit;font-weight:600;cursor:pointer;transition:border-radius .35s cubic-bezier(.42,1.67,.21,.9)}
+button:active{border-radius:12px}
+label{display:flex;gap:8px;align-items:center;color:var(--muted)}
+</style></head><body>
+<div class="stage">
+  <div class="card hero"><svg data-fill="var(--ink)" viewBox="0 0 256 256"></svg><small>Grande</small></div>
+  <div class="card"><div class="tile"><svg data-fill="#0842A0" viewBox="0 0 256 256" width="80"></svg></div><small>Icono de app</small>
+    <div class="dark"><svg data-fill="#A8C7FA" viewBox="0 0 256 256" width="78"></svg></div><small>Fondo oscuro</small></div>
+  <div class="card"><div class="row"><svg data-fill="var(--ink)" viewBox="0 0 256 256" width="48"></svg><svg data-fill="var(--ink)" viewBox="0 0 256 256" width="32"></svg><svg data-fill="var(--ink)" viewBox="0 0 256 256" width="20"></svg></div><small>48 · 32 · 20 px</small></div>
+</div>
+<div class="row"><button id="play">Repetir</button><label><input type="checkbox" id="loop" checked> En bucle</label></div>
+<script>
+// Springs: M3 Expressive motion scheme (dampingRatio / stiffness)
+const FAST={z:.6,k:800}, DEF={z:.8,k:380}, SLOW={z:.8,k:200};
+function springAt(t,s,from,to){ // closed-form underdamped spring, t in seconds
+  if(t<=0) return from; const w=Math.sqrt(s.k), z=s.z, wd=w*Math.sqrt(1-z*z);
+  const e=Math.exp(-z*w*t), x=e*(Math.cos(wd*t)+(z*w/wd)*Math.sin(wd*t));
+  return to+(from-to)*x;
+}
+const N=180;
+function cookiePath(scale,amp,rot){ let d=''; for(let i=0;i<N;i++){const t=i/N*2*Math.PI;
+  const r=116*scale*(1-amp+amp*Math.cos(9*(t-rot)));const x=128+r*Math.cos(t-Math.PI/2),y=128+r*Math.sin(t-Math.PI/2);d+=(i?'L':'M')+x.toFixed(2)+' '+y.toFixed(2);} return d+'Z'; }
+function pill(cx,cy,hw,hh){ hw=Math.max(hw,hh); const r=hh; return `M${cx-hw+r} ${cy-hh}H${cx+hw-r}A${r} ${r} 0 0 1 ${cx+hw-r} ${cy+hh}H${cx-hw+r}A${r} ${r} 0 0 1 ${cx-hw+r} ${cy-hh}Z`; }
+const svgs=[...document.querySelectorAll('svg[data-fill]')];
+svgs.forEach((s,i)=>{ s.innerHTML=`<defs><filter id="goo${i}" x="-20%" y="-20%" width="140%" height="140%"><feGaussianBlur stdDeviation="6"/><feColorMatrix values="1 0 0 0 0 0 1 0 0 0 0 0 1 0 0 0 0 0 24 -11"/></filter>
+<mask id="m${i}"><rect width="256" height="256" fill="#fff"/><g filter="url(#goo${i})" fill="#000"><circle class="cam" cx="128" cy="94" r="0"/><rect class="neck" x="128" y="94" width="0" height="0"/><path class="drop"/></g></mask></defs>
+<path class="cookie" mask="url(#m${i})" fill="${s.dataset.fill}"/>`; });
+let t0=performance.now();
+function frame(now){
+  if(window.frameAt!==undefined) now=window.frameAt;
+  const t=(now-t0)/1000;
+  const sc=springAt(t,DEF,0,1), amp=springAt(t-.1,SLOW,0,.06), rot=springAt(t,SLOW,-.7,0);
+  const cam=springAt(t-.35,FAST,0,18);
+  const dy=springAt(t-.7,DEF,94,146);             // the drop falls from the camera
+  const hw=springAt(t-1.0,FAST,13,78), hh=springAt(t-1.0,FAST,13,22); // and opens into the island
+  const dropOn=t>.7, land=springAt(t-1.0,DEF,0,1), nw=dropOn?Math.max(0,9+13*land):0;
+  for(const s of svgs){
+    s.querySelector('.cookie').setAttribute('d',cookiePath(Math.max(sc,0),amp,rot));
+    s.querySelector('.cam').setAttribute('r',Math.max(cam,0).toFixed(2));
+    s.querySelector('.drop').setAttribute('d',dropOn?pill(128,dy,hw,hh):'');
+    const n=s.querySelector('.neck'); n.setAttribute('x',128-nw/2); n.setAttribute('width',nw); n.setAttribute('height',dropOn?Math.max(0,dy-94):0); n.setAttribute('rx',nw/2);
+  }
+  if(t>4.2 && document.getElementById('loop').checked) t0=now+400;
+  requestAnimationFrame(frame);
+}
+const fixed=location.hash.match(/t=([\d.]+)/);
+if(fixed){ const T=+fixed[1]*1000; t0=0; const tick=()=>{frame.once=true}; window.frameAt=T; }
+requestAnimationFrame(frame);
+document.getElementById('play').onclick=()=>t0=performance.now();
+</script></body></html>

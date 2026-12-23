@@ -1,0 +1,5 @@
+- Privacidade: com o telefone bloqueado, mensagens, códigos e eventos ficam ocultos, e responder exige desbloquear.
+- Compatível com TalkBack.
+- Regras por app em Apps.
+- Copiar relatório em About.
+- Texto maior e atualizações mais seguras.

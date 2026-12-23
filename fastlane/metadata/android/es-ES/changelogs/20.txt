@@ -1,0 +1,3 @@
+- Corregido en Android 12 y 13: tocar la isla, abrir apps o usar los botones de llamada cerraba la isla.
+- Corregido en Android 12 y 13: el botón de Ajustes rápidos podía detener la isla.
+- Corregido en Android 12: conectar auriculares Bluetooth podía detener la isla.

@@ -1,0 +1,2 @@
+- Brillo de la linterna: desliza de lado sobre su píldora para cambiarlo (teléfonos con flash regulable, como los Pixel).
+- Las apps de viajes como Lyft ya no se quedan en «Llegando» durante el viaje.

@@ -1,0 +1,5 @@
+- Privacy: with the phone locked, messages, codes and calendar events are now hidden, and replying needs unlocking.
+- TalkBack support.
+- Per-app rules in Apps.
+- Copy report in About.
+- Larger text and safer updates.

@@ -1,0 +1,3 @@
+- Timers and other text in the small island shrink to fit narrow wings instead of being cut off.
+- Flashlight: a brightness meter in the pill.
+- The demo music has three songs, so next and previous work in the demo.

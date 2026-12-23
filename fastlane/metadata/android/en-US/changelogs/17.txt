@@ -1,0 +1,2 @@
+- Flashlight brightness: swipe sideways on its pill to change it (phones with adjustable flash, like Pixel).
+- Ride apps like Lyft no longer stay on "Arriving" during the trip.

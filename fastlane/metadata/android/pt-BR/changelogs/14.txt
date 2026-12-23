@@ -1,0 +1,3 @@
+- Compatível com o Shizuku: conceda as permissões extras sem computador.
+- Nova chave para ocultar os ícones de notificação do Android.
+- Desbloqueie as configurações restritas com o Shizuku no Android 13+.

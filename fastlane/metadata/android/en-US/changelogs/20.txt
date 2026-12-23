@@ -1,0 +1,3 @@
+- Fixed on Android 12 and 13: tapping the island, opening apps or using the call buttons closed the island.
+- Fixed on Android 12 and 13: the Quick Settings tile could stop the island.
+- Fixed on Android 12: connecting Bluetooth earbuds could stop the island.

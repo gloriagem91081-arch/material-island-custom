@@ -1,0 +1,3 @@
+- Los temporizadores y demás textos de la isla pequeña se encogen para caber en alas estrechas en vez de cortarse.
+- Linterna: un medidor de brillo en la píldora.
+- La música de prueba tiene tres canciones, así que siguiente y anterior funcionan en la demo.

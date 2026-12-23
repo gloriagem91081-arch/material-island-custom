@@ -1,0 +1,3 @@
+- Compatible con Shizuku: concede los permisos extra sin ordenador.
+- Nuevo interruptor para ocultar los iconos de notificaciones de Android.
+- Desbloquea los ajustes restringidos con Shizuku en Android 13+.

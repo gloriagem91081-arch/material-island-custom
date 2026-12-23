@@ -1,0 +1,5 @@
+- New home screen with a status card, live preview and Pause/Try buttons.
+- New icon and logo: the island as a liquid drop inside a Material 3 shape.
+- Flat illustrations on morphing Material shapes; no more gradients.
+- Expressive lists, button groups and buttons.
+- The accessibility notice is always shown before turning on the service.

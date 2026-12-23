@@ -1,0 +1,3 @@
+- Temporizadores e outros textos da ilha pequena diminuem para caber em asas estreitas em vez de serem cortados.
+- Lanterna: um medidor de brilho na pílula.
+- A música de teste tem três faixas, então próxima e anterior funcionam na demo.

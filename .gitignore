@@ -1,0 +1,15 @@
+.gradle/
+build/
+local.properties
+.idea/
+*.iml
+.kotlin/
+shots/
+
+# Claves de firma: nunca en el repo (viven en ../material-island-keys y en los secretos de GitHub)
+*.jks
+*.keystore
+keystore.properties
+
+# Notas locales para Claude Code
+/CLAUDE.md

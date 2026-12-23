@@ -1,0 +1,1 @@
+- Espejo con aro de luz: un acceso opcional de la cámara abre la cámara delantera en una tarjeta. El aro de luz pone el borde en blanco cálido y la pantalla al brillo máximo. No se graba ni se guarda nada.

@@ -1,0 +1,3 @@
+- Flashlight indicator: see when it's on and turn it off from the island.
+- Missed calls stay in the island with Call back.
+- Page dots and swiping through all your activities.

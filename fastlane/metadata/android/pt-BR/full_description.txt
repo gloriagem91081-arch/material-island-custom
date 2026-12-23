@@ -1,0 +1,40 @@
+<p>O Material Island transforma o furo da câmera numa superfície viva para tudo o que está acontecendo no seu celular. Ele segue o visual do Pixel: cores do Material You, formas do Material 3 Expressive e animações com molas.</p>
+
+<p><b>O que aparece na ilha</b></p>
+<ul>
+<li><b>Música:</b> uma pílula pequena, um card com controles e depois a capa do álbum inteira sobre um fundo desfocado</li>
+<li><b>Chamadas:</b> atenda ou recuse pela ilha, com o tempo da chamada enquanto você fala</li>
+<li><b>Timers, cronômetros e navegação</b> com progresso ao vivo</li>
+<li><b>Downloads</b> e outras notificações de progresso</li>
+<li><b>Carregamento:</b> um anel ondulado e um card com o tempo até carregar, velocidade e temperatura</li>
+<li><b>Códigos de verificação:</b> copie o código com um toque</li>
+<li><b>Corridas e entregas:</b> horário de chegada, rota com etapas, motorista e placa (Uber, DiDi, Rappi, DoorDash, Amazon e mais)</li>
+<li><b>Bluetooth:</b> fones, headphones, caixas de som e notebooks com a bateria deles</li>
+<li><b>Ponto de privacidade</b> enquanto a câmera ou o microfone estão em uso</li>
+<li><b>Conversas não lidas</b> como pequenas bolhas ao lado da câmera</li>
+<li><b>At a glance</b> (opcional): clima, próximo evento da agenda, placares ao vivo e alertas</li>
+<li><b>Atalhos:</b> toque na câmera em repouso para abrir um card com os atalhos que você escolher</li>
+</ul>
+
+<p><b>Do seu jeito</b></p>
+<ul>
+<li>Três estilos de abertura: <i>Transformar</i>; <i>Gota líquida</i>, em que uma gota se estica da câmera e se abre; e <i>Barra líquida</i>, uma barra de status no estilo Pixel de ponta a ponta que se recolhe na câmera. Você escolhe o que ela mostra: velocidade da rede, temperatura da bateria, RAM e mais</li>
+<li>Um bloco nas Configurações rápidas para pausar ou retomar a ilha</li>
+<li>Em inglês, espanhol e português do Brasil, com um guia de configuração passo a passo</li>
+<li>Calibração de tamanho e posição para o furo da sua câmera</li>
+<li>Gestos: ações para toque, toque longo e deslizar</li>
+<li>Escolha quais apps e quais atividades podem usar a ilha</li>
+<li>Faça backup e restaure suas configurações</li>
+</ul>
+
+<p><b>Permissões</b></p>
+<ul>
+<li><b>Acesso às notificações</b> para mostrar música, chamadas, timers e outras atividades. Nada é armazenado nem enviado para lugar nenhum.</li>
+<li><b>Serviço de acessibilidade</b>, usado só para mostrar a ilha sobre a barra de status e saber qual app está em primeiro plano. Ele nunca lê o que está na sua tela. O app mostra um aviso explicando isso antes de você ativá-lo.</li>
+<li><b>Internet</b> só é usada pelo At a glance, e só se você ativá-lo.</li>
+</ul>
+
+<p><b>Serviços de rede</b></p>
+<p>O At a glance vem desligado. Quando você o ativa, ele busca o clima no Open-Meteo e os placares na ESPN. A agenda é lida no celular e nunca sai dele. O resto do app funciona totalmente off-line.</p>
+
+<p>Funciona no Android 12 ou mais recente, incluindo celulares Xiaomi, Redmi e POCO. Grátis, sem anúncios, sem conta, sem rastreamento.</p>

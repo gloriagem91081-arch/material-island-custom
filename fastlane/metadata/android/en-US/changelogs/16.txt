@@ -1,0 +1,1 @@
+- Music gestures on the small island: swipe right for the next song, left to restart or go back, up to pause or play.

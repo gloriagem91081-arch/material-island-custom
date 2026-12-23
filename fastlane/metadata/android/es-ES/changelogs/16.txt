@@ -1,0 +1,1 @@
+- Gestos de música en la isla pequeña: desliza a la derecha para la siguiente canción, a la izquierda para volver al principio o a la anterior, y hacia arriba para pausar o reproducir.

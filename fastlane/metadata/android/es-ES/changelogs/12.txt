@@ -1,0 +1,5 @@
+- Nueva pantalla de inicio con tarjeta de estado, vista previa y botones Pausar/Probar.
+- Icono y logo nuevos: la isla como gota líquida dentro de una forma de Material 3.
+- Ilustraciones planas sobre formas de Material que cambian; sin degradados.
+- Listas, grupos de botones y botones expresivos.
+- El aviso de accesibilidad se muestra siempre antes de activar el servicio.

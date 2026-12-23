@@ -1,0 +1,3 @@
+- Indicador de lanterna: veja quando está ligada e desligue pela ilha.
+- Chamadas perdidas ficam na ilha com Retornar chamada.
+- Pontos de página e deslizar entre todas as suas atividades.
