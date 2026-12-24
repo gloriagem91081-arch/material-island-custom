@@ -34,17 +34,26 @@ public class ModuleEntry implements IXposedHookLoadPackage {
         Log.i(TAG, "skeleton loaded in " + pkg + " process=" + lpparam.processName);
 
         // 參數橋驗證：只報告是否存在與長度，不把設置內容寫進日誌。
+        // 註冊檔案變更監聽，應用鏡像更新時即時重讀（key 恆為 null，見 LSPosed wiki）。
         try {
-            XSharedPreferences prefs = new XSharedPreferences(SELF_PACKAGE, BRIDGE_PREFS);
-            prefs.reload();
-            String json = prefs.getString(KEY_SETTINGS_JSON, null);
-            if (json == null) {
-                Log.i(TAG, "param bridge: no settings yet (open the app once to mirror them)");
-            } else {
-                Log.i(TAG, "param bridge: settings readable, length=" + json.length());
-            }
+            final XSharedPreferences prefs = new XSharedPreferences(SELF_PACKAGE, BRIDGE_PREFS);
+            logBridge(prefs);
+            prefs.registerOnSharedPreferenceChangeListener((sharedPreferences, key) -> {
+                prefs.reload();
+                logBridge(prefs);
+            });
         } catch (Throwable t) {
             Log.w(TAG, "param bridge read failed", t);
+        }
+    }
+
+    private static void logBridge(XSharedPreferences prefs) {
+        prefs.reload();
+        String json = prefs.getString(KEY_SETTINGS_JSON, null);
+        if (json == null) {
+            Log.i(TAG, "param bridge: no settings yet (open the app once to mirror them)");
+        } else {
+            Log.i(TAG, "param bridge: settings readable, length=" + json.length());
         }
     }
 }
