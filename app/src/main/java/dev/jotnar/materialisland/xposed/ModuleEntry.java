@@ -69,7 +69,21 @@ public class ModuleEntry implements IXposedHookLoadPackage {
     private static WindowManager.LayoutParams hostParams;
 
     // 第 3 步狀態：媒體會話、前台包名、顯隱評估。
-    private static final Handler mainHandler = new Handler(Looper.getMainLooper());
+    // 懶初始化：LSPosed 在 zygote fork 階段載入入口類時主 Looper 尚不存在，
+    // 靜態初始化 new Handler() 會 ExceptionInInitializerError 令模塊整體未載入。
+    // 必須等 Application 就緒（createHostWindow/startMediaMonitor）才建立。
+    private static Handler mainHandler;
+
+    private static Handler mainHandler() {
+        Handler h = mainHandler;
+        if (h == null) {
+            Looper looper = Looper.getMainLooper();
+            if (looper == null) return null;
+            h = new Handler(looper);
+            mainHandler = h;
+        }
+        return h;
+    }
     private static MediaSessionManager mediaSessionManager;
     private static final Map<MediaController, MediaController.Callback> mediaCallbacks =
             new IdentityHashMap<>();
@@ -97,7 +111,8 @@ public class ModuleEntry implements IXposedHookLoadPackage {
             }
             foregroundPkg = detectForegroundPkg();
             evaluateVisibility("poll");
-            mainHandler.postDelayed(this, 1000L);
+            Handler h = mainHandler();
+            if (h != null) h.postDelayed(this, 1000L);
         }
     };
 
@@ -109,7 +124,8 @@ public class ModuleEntry implements IXposedHookLoadPackage {
                 hostView.advanceWave();
                 hostView.invalidate();
             }
-            mainHandler.postDelayed(this, 150L);
+            Handler h = mainHandler();
+            if (h != null) h.postDelayed(this, 150L);
         }
     };
 
@@ -131,7 +147,8 @@ public class ModuleEntry implements IXposedHookLoadPackage {
                 bridgePrefs.reload();
                 logBridge(bridgePrefs);
                 if (hostView != null) {
-                    new Handler(Looper.getMainLooper()).post(ModuleEntry::applyHostSettings);
+                    Handler h = mainHandler();
+                    if (h != null) h.post(ModuleEntry::applyHostSettings);
                 }
             };
             bridgePrefs.registerOnSharedPreferenceChangeListener(bridgeListener);
@@ -247,7 +264,7 @@ public class ModuleEntry implements IXposedHookLoadPackage {
                 // SystemUI 持 MEDIA_CONTENT_CONTROL，listener 可傳 null，
                 // 不依賴通知監聽綁定（舊路徑失效點）。
                 mediaSessionManager.addOnActiveSessionsChangedListener(
-                        sessionsListener, null, mainHandler);
+                        sessionsListener, null, mainHandler());
                 attachSessions(mediaSessionManager.getActiveSessions(null));
                 Log.i(TAG, "media monitor started in SystemUI");
             }
@@ -256,8 +273,13 @@ public class ModuleEntry implements IXposedHookLoadPackage {
         }
         foregroundPkg = detectForegroundPkg();
         evaluateVisibility("monitor-start");
-        mainHandler.postDelayed(pollRunnable, 1000L);
-        mainHandler.postDelayed(waveRunnable, 150L);
+        Handler h = mainHandler();
+        if (h != null) {
+            h.postDelayed(pollRunnable, 1000L);
+            h.postDelayed(waveRunnable, 150L);
+        } else {
+            Log.w(TAG, "media monitor: main looper not ready, polling not started");
+        }
     }
 
     private static void attachSessions(List<MediaController> controllers) {
@@ -302,7 +324,7 @@ public class ModuleEntry implements IXposedHookLoadPackage {
                         evaluateVisibility("session-destroyed");
                     }
                 };
-                c.registerCallback(cb, mainHandler);
+                c.registerCallback(cb, mainHandler());
                 mediaCallbacks.put(c, cb);
             }
         } catch (Throwable t) {
