@@ -296,6 +296,11 @@ data class IslandSettings(
 object SettingsStore {
     private const val KEY = "settings_json"
     private lateinit var prefs: SharedPreferences
+
+    // 參數橋（模塊版第 1 步）：把設置 JSON 鏡像到 island_module，
+    // 供 SystemUI/system_server 內的模塊入口經 XSharedPreferences 讀取。
+    // 鏡像失敗（無 LSPosed、權限被拒）不影響原設置與舊路徑。
+    private var bridgePrefs: SharedPreferences? = null
     val json = Json { ignoreUnknownKeys = true; encodeDefaults = true; prettyPrint = true }
 
     private val _flow = MutableStateFlow(IslandSettings())
@@ -305,12 +310,27 @@ object SettingsStore {
     fun init(context: Context) {
         prefs = context.getSharedPreferences("island", Context.MODE_PRIVATE)
         _flow.value = prefs.getString(KEY, null)?.let { decode(it) } ?: IslandSettings()
+        bridgePrefs = runCatching {
+            @Suppress("DEPRECATION")
+            context.getSharedPreferences("island_module", Context.MODE_WORLD_READABLE)
+        }.getOrNull()
+        mirrorToBridge()
     }
 
     fun update(block: (IslandSettings) -> IslandSettings) {
         val next = block(_flow.value)
         _flow.value = next
         prefs.edit().putString(KEY, json.encodeToString(IslandSettings.serializer(), next)).apply()
+        mirrorToBridge()
+    }
+
+    private fun mirrorToBridge() {
+        val bridge = bridgePrefs ?: return
+        runCatching {
+            bridge.edit()
+                .putString(KEY, json.encodeToString(IslandSettings.serializer(), _flow.value))
+                .apply()
+        }
     }
 
     fun reset() = update { IslandSettings(calibration = false) }
