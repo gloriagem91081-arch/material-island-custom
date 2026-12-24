@@ -21,6 +21,7 @@ import android.media.session.MediaSessionManager;
 import android.media.session.PlaybackState;
 import android.os.Binder;
 import android.os.Handler;
+import android.os.HandlerThread;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.Parcel;
@@ -124,6 +125,15 @@ public class ModuleEntry implements IXposedHookLoadPackage {
     private static boolean recentsGestureActive;
     private static long recentsGestureAtMs;
     private static BroadcastReceiver recentsReceiver;
+    // system_server 側專用背景線程：recents hook 回調在 WindowManagerGlobalLock
+    // 持有期間觸發，絕不能同步 sendBroadcast（AMS.broadcastIntent 要拿
+    // ActivityManagerService 鎖，與 OomAdjuster 持 AMS 鎖等 WM 鎖形成鎖序反轉
+    // 死鎖，2026-12-25 01:05 實機 ANR 證實）。回調只 post 到此線程立刻返回，
+    // 廣播在鎖外異步發。線程在 hook 安裝時（無鎖）預先啟動。
+    private static HandlerThread recentsThread;
+    private static Handler recentsHandler;
+    private static String lastRecentsEvent;
+    private static long lastRecentsEventAtMs;
     // ActivityTaskManager 反射快取，避免快速輪詢每次重查。
     private static Object atmService;
     private static Method atmGetTasks;
@@ -246,25 +256,32 @@ public class ModuleEntry implements IXposedHookLoadPackage {
     // RecentsAnimation.startRecentsActivity(IRecentsAnimationRunner,long[,...])
     // RecentsAnimation.onAnimationFinished(int,boolean toHome)
     // RecentsAnimationController.initialize/startAnimation/cancelAnimation
-    // 多點 hook 互為備援，任一觸發即廣播，SystemUI 側去重；全部 try/catch。
+    // 只留一個最早觸發點：ATMS.startRecentsActivity 是 launcher 手勢一啟動、
+    // 應用脫離全屏開始縮小那一刻呼叫的；其餘 start 備援點（RecentsAnimation /
+    // Controller.initialize / startAnimation）全部移除，減少重入與廣播次數。
+    // end/cancel 是不同生命週期事件（滑回全屏藏起），各留一個。
+    // 所有回調只 post 到背景線程立刻返回，絕不在 WM 鎖內同步廣播（死鎖教訓）。
     private static void installRecentsHooks(ClassLoader classLoader) {
+        try {
+            recentsThread = new HandlerThread("MaterialIslandRecents");
+            recentsThread.start();
+            recentsHandler = new Handler(recentsThread.getLooper());
+        } catch (Throwable t) {
+            Log.w(TAG, "recents handler thread start failed", t);
+            recentsHandler = null;
+        }
         hookAll(classLoader, "com.android.server.wm.ActivityTaskManagerService",
-                "startRecentsActivity", param -> sendRecentsEvent("start-atms"));
-        hookAll(classLoader, "com.android.server.wm.RecentsAnimation",
-                "startRecentsActivity", param -> sendRecentsEvent("start-recents"));
-        hookAll(classLoader, "com.android.server.wm.RecentsAnimationController",
-                "initialize", param -> sendRecentsEvent("start-init"));
-        hookAll(classLoader, "com.android.server.wm.RecentsAnimationController",
-                "startAnimation", param -> sendRecentsEvent("start-anim"));
+                "startRecentsActivity", param -> enqueueRecentsEvent("start-atms"));
         hookAll(classLoader, "com.android.server.wm.RecentsAnimation",
                 "onAnimationFinished", param -> {
                     boolean toHome = param.args != null && param.args.length >= 2
                             && Boolean.TRUE.equals(param.args[1]);
-                    sendRecentsEvent(toHome ? "end-home" : "end-app");
+                    enqueueRecentsEvent(toHome ? "end-home" : "end-app");
                 });
         hookAll(classLoader, "com.android.server.wm.RecentsAnimationController",
-                "cancelAnimation", param -> sendRecentsEvent("cancel"));
-        Log.i(TAG, "recents hooks installed in system_server");
+                "cancelAnimation", param -> enqueueRecentsEvent("cancel"));
+        Log.i(TAG, "recents hooks installed in system_server async="
+                + (recentsHandler != null));
     }
 
     private interface HookAction {
@@ -291,9 +308,25 @@ public class ModuleEntry implements IXposedHookLoadPackage {
         }
     }
 
-    /** system_server → SystemUI：前台廣播，應用一脫離全屏就送達。 */
-    private static void sendRecentsEvent(String event) {
+    /**
+     * Hook 回調入口（WM 鎖內）：只 post 到背景線程立刻返回，絕不同步廣播。
+     * 背景線程不可用時直接丟棄事件，寧可膠囊遲跳也絕不死鎖 system_server。
+     */
+    private static void enqueueRecentsEvent(String event) {
+        Handler h = recentsHandler;
+        if (h == null) return;
+        h.post(() -> dispatchRecentsEvent(event));
+    }
+
+    /** system_server → SystemUI：在背景線程、所有系統鎖外異步廣播。 */
+    private static void dispatchRecentsEvent(String event) {
         try {
+            long now = System.currentTimeMillis();
+            if (event.equals(lastRecentsEvent) && now - lastRecentsEventAtMs < 300L) {
+                return;
+            }
+            lastRecentsEvent = event;
+            lastRecentsEventAtMs = now;
             Log.i(TAG, "recents event " + event);
             Class<?> atClass = Class.forName("android.app.ActivityThread");
             Object app = atClass.getMethod("currentApplication").invoke(null);
