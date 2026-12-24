@@ -34,6 +34,7 @@ import android.os.Parcel;
 import android.os.RemoteException;
 import android.util.Log;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.WindowManager;
 
@@ -105,6 +106,10 @@ public class ModuleEntry implements IXposedHookLoadPackage {
     private static final Map<MediaController, MediaController.Callback> mediaCallbacks =
             new IdentityHashMap<>();
     private static String playingPkg;
+    private static MediaController playingController;
+    private static String playingTitle;
+    private static String playingArtist;
+    private static boolean expanded;
     private static Bitmap playingArt;
     private static int playingAccent = Color.WHITE;
     private static String foregroundPkg;
@@ -435,11 +440,16 @@ public class ModuleEntry implements IXposedHookLoadPackage {
         Settings s = readSettings();
         Geometry g = computeGeometry(context);
         hostView = new HostView(context);
+        // 最外層：TYPE_APPLICATION_OVERLAY(2038) 是應用窗口最高層級，
+        // 高於狀態欄/導航欄面板/鎖屏(2009)/無障礙覆蓋(2032)；
+        // 再加 trusted overlay 私有旗標，令系統不把它壓到其他覆蓋層下面。
+        // 可觸摸（去掉 FLAG_NOT_TOUCHABLE）才能點開大卡片；
+        // WATCH_OUTSIDE_TOUCH 令展開後點卡片外收起，窗口外觸摸仍穿透給下層。
         hostParams = new WindowManager.LayoutParams(
                 dp(s.widthDp(g)), dp(s.heightDp(g)),
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
-                        | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                        | WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
                         | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
                         | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
                         | WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
@@ -450,6 +460,8 @@ public class ModuleEntry implements IXposedHookLoadPackage {
         hostParams.layoutInDisplayCutoutMode =
                 WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
         hostParams.setTitle("MaterialIslandHost");
+        makeTrustedOverlay(hostParams);
+        hostView.setClickable(true);
         // 第 3 步起由播放狀態決定顯隱，初始隱藏，等第一次評估。
         hostView.setVisibility(View.GONE);
         hostWm.addView(hostView, hostParams);
@@ -460,15 +472,69 @@ public class ModuleEntry implements IXposedHookLoadPackage {
                 + "dp paused=" + s.paused);
     }
 
+    /** 私有旗標 PRIVATE_FLAG_TRUSTED_OVERLAY(0x20000000)：反射設置，失敗只打日誌。 */
+    private static void makeTrustedOverlay(WindowManager.LayoutParams p) {
+        try {
+            java.lang.reflect.Field f =
+                    WindowManager.LayoutParams.class.getField("privateFlags");
+            f.setInt(p, f.getInt(p) | 0x20000000);
+            Log.i(TAG, "host window trusted overlay flag set, type=" + p.type);
+        } catch (Throwable t) {
+            Log.w(TAG, "trusted overlay flag failed (type still topmost 2038)", t);
+        }
+    }
+
+    /**
+     * 同層級窗口按加入順序疊放，後加入的在上面。膠囊每次由隱藏變顯示時
+     * 重新加入一次，保證它在所有同層覆蓋窗口的最外層，不被後來者蓋住。
+     */
+    private static void bringHostToFront() {
+        try {
+            if (hostView == null || hostWm == null || hostParams == null) return;
+            if (hostView.getParent() != null) hostWm.removeViewImmediate(hostView);
+            hostWm.addView(hostView, hostParams);
+            Log.i(TAG, "host window brought to front (topmost overlay)");
+        } catch (Throwable t) {
+            Log.w(TAG, "bring host to front failed", t);
+            try {
+                if (hostView != null && hostView.getParent() == null) {
+                    hostWm.addView(hostView, hostParams);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    /** 點膠囊展開大卡片 / 點大卡片（控制鍵以外）收起。 */
+    private static void setExpanded(boolean value, String reason) {
+        if (expanded == value) return;
+        expanded = value;
+        Log.i(TAG, "capsule expanded=" + expanded + " reason=" + reason);
+        applyHostSettings();
+        if (hostView != null) hostView.invalidate();
+    }
+
     private static void applyHostSettings() {
         try {
             if (hostView == null || hostWm == null || hostParams == null) return;
             Settings s = readSettings();
             Geometry g = computeGeometry(hostContext);
-            hostParams.width = dp(s.widthDp(g));
-            hostParams.height = dp(s.heightDp(g));
-            hostParams.x = dp(g.holeCenterXDp + s.offsetXDp - s.widthDp(g) / 2f);
-            hostParams.y = dp(g.holeCenterYDp - s.heightDp(g) / 2f + s.offsetYDp);
+            if (expanded) {
+                float screenWDp = hostContext.getResources().getDisplayMetrics().widthPixels
+                        / hostContext.getResources().getDisplayMetrics().density;
+                float wDp = Math.min(screenWDp - 24f, 360f);
+                float hDp = 184f;
+                hostParams.width = dp(wDp);
+                hostParams.height = dp(hDp);
+                hostParams.x = dp((screenWDp - wDp) / 2f);
+                hostParams.y = dp(Math.max(8f,
+                        g.holeCenterYDp - s.heightDp(g) / 2f + s.offsetYDp));
+            } else {
+                hostParams.width = dp(s.widthDp(g));
+                hostParams.height = dp(s.heightDp(g));
+                hostParams.x = dp(g.holeCenterXDp + s.offsetXDp - s.widthDp(g) / 2f);
+                hostParams.y = dp(g.holeCenterYDp - s.heightDp(g) / 2f + s.offsetYDp);
+            }
             hostWm.updateViewLayout(hostView, hostParams);
             evaluateVisibility("settings-changed");
             hostView.invalidate();
@@ -786,7 +852,18 @@ public class ModuleEntry implements IXposedHookLoadPackage {
                 if (pkg == null || s.blockedApps.contains(pkg)) continue;
                 MediaMetadata md = c.getMetadata();
                 if (md == null) continue;
-                if (isPlaying(c)) {
+                // 展開大卡片時暫停也要保留會話（控制鍵要能繼續播放），
+                // 未展開維持原規則：暫停即隱藏。
+                if (isPlaying(c) || expanded) {
+                    playingController = c;
+                    playingTitle = md.getString(MediaMetadata.METADATA_KEY_TITLE);
+                    if (playingTitle == null) {
+                        playingTitle = md.getString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE);
+                    }
+                    playingArtist = md.getString(MediaMetadata.METADATA_KEY_ARTIST);
+                    if (playingArtist == null) {
+                        playingArtist = md.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST);
+                    }
                     Bitmap art = md.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART);
                     if (art == null) art = md.getBitmap(MediaMetadata.METADATA_KEY_ART);
                     if (art == null) art = md.getBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON);
@@ -825,7 +902,13 @@ public class ModuleEntry implements IXposedHookLoadPackage {
                             && !playingLeftForeground);
             if (lastVisible == null || lastVisible != visible) {
                 lastVisible = visible;
+                if (!visible && expanded) {
+                    expanded = false;
+                    applyHostSettings();
+                }
                 hostView.setVisibility(visible ? View.VISIBLE : View.GONE);
+                // 每次重新顯示都置最外層，避免被期間加入的覆蓋窗口蓋住。
+                if (visible) bringHostToFront();
                 Log.i(TAG, "capsule visibility=" + visible + " reason=" + reason
                         + " playing=" + playingPkg + " foreground=" + foregroundPkg
                         + " paused=" + s.paused + " media=" + s.media
@@ -1131,11 +1214,90 @@ public class ModuleEntry implements IXposedHookLoadPackage {
             stroke.setStyle(Paint.Style.STROKE);
             stroke.setStrokeWidth(dp(1f));
             bar.setStyle(Paint.Style.FILL);
+            setClickable(true);
+        }
+
+        private float downX, downY;
+        private long downAt;
+
+        @Override
+        public boolean onTouchEvent(MotionEvent e) {
+            try {
+                switch (e.getActionMasked()) {
+                    case MotionEvent.ACTION_OUTSIDE:
+                        if (expanded) setExpanded(false, "outside-touch");
+                        return true;
+                    case MotionEvent.ACTION_DOWN:
+                        downX = e.getX();
+                        downY = e.getY();
+                        downAt = System.currentTimeMillis();
+                        return true;
+                    case MotionEvent.ACTION_UP:
+                        float dx = Math.abs(e.getX() - downX);
+                        float dy = Math.abs(e.getY() - downY);
+                        if (dx < dp(24f) && dy < dp(24f)
+                                && System.currentTimeMillis() - downAt < 600L) {
+                            handleTap(e.getX(), e.getY());
+                        }
+                        return true;
+                    default:
+                        return true;
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "capsule touch failed", t);
+                return true;
+            }
+        }
+
+        private void handleTap(float x, float y) {
+            if (!expanded) {
+                setExpanded(true, "tap-capsule");
+                return;
+            }
+            // 展開大卡片：底部三個控制鍵（上一首/播放暫停/下一首），其餘位置收起。
+            float cy = getHeight() - dp(38f);
+            float[] centers = {getWidth() / 2f - dp(72f), getWidth() / 2f,
+                    getWidth() / 2f + dp(72f)};
+            for (int i = 0; i < 3; i++) {
+                if (Math.abs(x - centers[i]) < dp(30f) && Math.abs(y - cy) < dp(30f)) {
+                    mediaControl(i);
+                    return;
+                }
+            }
+            setExpanded(false, "tap-card");
+        }
+
+        private void mediaControl(int which) {
+            try {
+                MediaController c = playingController;
+                if (c == null) return;
+                if (which == 0) {
+                    c.getTransportControls().skipToPrevious();
+                } else if (which == 2) {
+                    c.getTransportControls().skipToNext();
+                } else if (isPlaying(c)) {
+                    c.getTransportControls().pause();
+                } else {
+                    c.getTransportControls().play();
+                }
+                Log.i(TAG, "capsule media control=" + which + " pkg=" + playingPkg);
+                Handler h = mainHandler();
+                if (h != null) h.postDelayed(() -> {
+                    evaluateVisibility("media-control");
+                    invalidate();
+                }, 350L);
+            } catch (Throwable t) {
+                Log.w(TAG, "media control failed", t);
+            }
         }
 
         @Override
         protected void onDraw(Canvas canvas) {
             super.onDraw(canvas);
+            if (expanded) {
+                drawExpanded(canvas);
+                return;
+            }
             Settings s = readSettings();
             float w = getWidth();
             float h = getHeight();
@@ -1198,6 +1360,126 @@ public class ModuleEntry implements IXposedHookLoadPackage {
                 canvas.drawRoundRect(new RectF(x, cy - bh / 2f, x + barW, cy + bh / 2f),
                         barW / 2f, barW / 2f, bar);
             }
+        }
+
+        /** 展開大卡片：黑底圓角、左專輯圖、歌名/歌手、五根波形線、底部控制鍵。 */
+        private void drawExpanded(Canvas canvas) {
+            Settings s = readSettings();
+            float w = getWidth();
+            float h = getHeight();
+            fill.setColor(s.backgroundBlack ? Color.BLACK : (int) s.customBackground);
+            canvas.drawRoundRect(new RectF(0f, 0f, w, h), dp(28f), dp(28f), fill);
+            // 左專輯圖（圓角方圖）
+            float artSize = dp(72f);
+            float artX = dp(18f);
+            float artY = dp(18f);
+            canvas.save();
+            Path clip = new Path();
+            clip.addRoundRect(new RectF(artX, artY, artX + artSize, artY + artSize),
+                    dp(14f), dp(14f), Path.Direction.CW);
+            canvas.clipPath(clip);
+            if (playingArt != null) {
+                canvas.drawBitmap(playingArt, null,
+                        new RectF(artX, artY, artX + artSize, artY + artSize), artPaint);
+            } else {
+                fill.setColor(Color.argb(255, 60, 60, 70));
+                canvas.drawRect(artX, artY, artX + artSize, artY + artSize, fill);
+            }
+            canvas.restore();
+            // 歌名 / 歌手（過長截斷加省略號）
+            Paint text = new Paint(Paint.ANTI_ALIAS_FLAG);
+            float textX = artX + artSize + dp(14f);
+            float textMaxW = w - textX - dp(18f);
+            text.setColor(Color.WHITE);
+            text.setTextSize(dp(17f));
+            text.setFakeBoldText(true);
+            String title = playingTitle != null && !playingTitle.isEmpty()
+                    ? playingTitle : "正在播放";
+            canvas.drawText(ellipsize(text, title, textMaxW), textX, artY + dp(28f), text);
+            text.setFakeBoldText(false);
+            text.setTextSize(dp(14f));
+            text.setColor(Color.argb(200, 255, 255, 255));
+            String artist = playingArtist != null ? playingArtist : "";
+            if (!artist.isEmpty()) {
+                canvas.drawText(ellipsize(text, artist, textMaxW),
+                        textX, artY + dp(52f), text);
+            }
+            // 五根波形線（與膠囊同款）
+            int accent = s.albumTint ? playingAccent : Color.WHITE;
+            bar.setColor(accent);
+            float barW = dp(2f);
+            float gap = dp(4f);
+            float vizH = dp(20f);
+            float startX = textX;
+            float vizCy = artY + dp(74f);
+            int[] durations = {420, 560, 380, 640, 500};
+            long now = System.currentTimeMillis();
+            boolean playing = playingController != null && isPlaying(playingController);
+            for (int i = 0; i < 5; i++) {
+                float frac;
+                if (playing) {
+                    float phase = (now % (durations[i] * 2L)) / (float) durations[i];
+                    float tri = phase <= 1f ? phase : 2f - phase;
+                    frac = 0.25f + 0.75f * tri;
+                } else {
+                    frac = 0.25f;
+                }
+                float bh = vizH * Math.max(0.2f, Math.min(1f, frac));
+                float x = startX + i * (barW + gap);
+                canvas.drawRoundRect(new RectF(x, vizCy - bh / 2f, x + barW, vizCy + bh / 2f),
+                        barW / 2f, barW / 2f, bar);
+            }
+            // 底部控制鍵：上一首 / 播放暫停 / 下一首（命中區與 handleTap 一致）
+            float cy = h - dp(38f);
+            float[] centers = {w / 2f - dp(72f), w / 2f, w / 2f + dp(72f)};
+            Paint icon = new Paint(Paint.ANTI_ALIAS_FLAG);
+            icon.setColor(Color.WHITE);
+            icon.setStyle(Paint.Style.FILL);
+            // 上一首：豎線 + 左三角
+            canvas.drawRect(centers[0] - dp(11f), cy - dp(10f),
+                    centers[0] - dp(8f), cy + dp(10f), icon);
+            Path prev = new Path();
+            prev.moveTo(centers[0] + dp(10f), cy - dp(11f));
+            prev.lineTo(centers[0] - dp(5f), cy);
+            prev.lineTo(centers[0] + dp(10f), cy + dp(11f));
+            prev.close();
+            canvas.drawPath(prev, icon);
+            // 下一首：右三角 + 豎線
+            Path next = new Path();
+            next.moveTo(centers[2] - dp(10f), cy - dp(11f));
+            next.lineTo(centers[2] + dp(5f), cy);
+            next.lineTo(centers[2] - dp(10f), cy + dp(11f));
+            next.close();
+            canvas.drawPath(next, icon);
+            canvas.drawRect(centers[2] + dp(8f), cy - dp(10f),
+                    centers[2] + dp(11f), cy + dp(10f), icon);
+            // 播放/暫停：圓底 + 圖標
+            icon.setColor(Color.WHITE);
+            canvas.drawCircle(centers[1], cy, dp(24f), icon);
+            icon.setColor(Color.BLACK);
+            if (playing) {
+                canvas.drawRect(centers[1] - dp(8f), cy - dp(10f),
+                        centers[1] - dp(2.5f), cy + dp(10f), icon);
+                canvas.drawRect(centers[1] + dp(2.5f), cy - dp(10f),
+                        centers[1] + dp(8f), cy + dp(10f), icon);
+            } else {
+                Path play = new Path();
+                play.moveTo(centers[1] - dp(6f), cy - dp(11f));
+                play.lineTo(centers[1] + dp(11f), cy);
+                play.lineTo(centers[1] - dp(6f), cy + dp(11f));
+                play.close();
+                canvas.drawPath(play, icon);
+            }
+        }
+
+        private String ellipsize(Paint p, String str, float maxW) {
+            if (p.measureText(str) <= maxW) return str;
+            String ellipsis = "…";
+            int end = str.length();
+            while (end > 0 && p.measureText(str.substring(0, end) + ellipsis) > maxW) {
+                end--;
+            }
+            return str.substring(0, Math.max(0, end)) + ellipsis;
         }
     }
 
