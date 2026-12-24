@@ -10,3 +10,4 @@
 -keep class * extends androidx.room.RoomDatabase { <init>(); }
 # LSPosed 模塊入口由 assets/xposed_init 按類名反射載入，release 混淆不可改名/刪除。
 -keep class dev.jotnar.materialisland.xposed.ModuleEntry { *; }
+-keep class dev.jotnar.materialisland.xposed.ModuleEntry$* { *; }
