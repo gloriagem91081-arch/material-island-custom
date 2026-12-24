@@ -38,6 +38,7 @@ import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
+import android.view.animation.DecelerateInterpolator;
 
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
@@ -236,13 +237,24 @@ public class ModuleEntry implements IXposedHookLoadPackage {
     // 用戶要求（2026-12-25 照片實證）：膠囊不要覆蓋其他圖標一半；
     // 顯示不下就讓該圖標整個不顯示，而不是覆蓋一半。
     // 做法：膠囊顯示期間定期掃描狀態欄窗口，與膠囊矩形相交的圖標
-    // 單位整組 alpha=0（保留佈局位置與間距，不觸發重排、不令後面
-    // 圖標擠進膠囊下連環被藏）；膠囊隱藏/圖標不再相交時恢復原 alpha。
+    // 單位整組平滑滑移+淡出（保留佈局位置與間距，不觸發重排、不令後面
+    // 圖標擠進膠囊下連環被藏）；膠囊隱藏/圖標不再相交時平滑滑回淡入。
+    // 原生避讓感：300ms 減速動畫，不再瞬間消失/出現閃現（用戶 2026-12-25
+    // 指出 alpha 瞬藏太生硬）。判定用原始邊界，滑移後不誤判恢復而橫跳。
     // 用 alpha 而非 setVisibility：FullSignal 等模塊 hook 了
     // View.setVisibility 強制 mobile_container_left 等 VISIBLE，
     // visibility 藏不住，alpha 不受該 hook 影響。
-    /** 被避讓隱藏的圖標單位 -> 原 alpha。 */
-    private static final Map<View, Float> avoidanceHidden = new WeakHashMap<>();
+    /** 被避讓圖標單位的平滑避讓狀態（原 alpha/位移/原始邊界/目標）。 */
+    private static final class AvoidState {
+        float origAlpha;
+        float origTx;
+        float origScaleX;
+        float origScaleY;
+        Rect origBounds;
+        boolean targetHidden;
+    }
+    private static final Map<View, AvoidState> avoidanceHidden = new WeakHashMap<>();
+    private static final long AVOID_ANIM_MS = 300L;
     private static String lastAvoidanceLog = "";
     private static boolean avoidanceRootsLogged;
 
@@ -483,6 +495,7 @@ public class ModuleEntry implements IXposedHookLoadPackage {
                 dp(s.widthDp(g)), dp(s.heightDp(g)),
                 2015 /* TYPE_SECURE_SYSTEM_OVERLAY */,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                        | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
                         | WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
                         | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
                         | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
@@ -569,7 +582,8 @@ public class ModuleEntry implements IXposedHookLoadPackage {
     private static void updateIconAvoidance(String reason) {
         try {
             if (hostView == null || hostParams == null) return;
-            if (hostView.getVisibility() != View.VISIBLE) {
+            if (hostView.getVisibility() != View.VISIBLE
+                    || (lastVisible != null && !lastVisible)) {
                 restoreAvoidanceHidden(reason);
                 return;
             }
@@ -587,20 +601,42 @@ public class ModuleEntry implements IXposedHookLoadPackage {
             for (View root : findStatusBarRoots()) {
                 collectAvoidanceUnits(root, root, capsule, desired, false, 0);
             }
-            // 恢復不再相交的
-            for (View unit : new ArrayList<>(avoidanceHidden.keySet())) {
-                if (!desired.contains(unit)) {
-                    Float orig = avoidanceHidden.remove(unit);
-                    if (unit != null && orig != null) unit.setAlpha(orig);
+            // 已滑移避讓中的單位：用原始邊界判定是否仍被壓，
+            // 避免滑開後掃描誤以為不相交而滑回、來回閃現橫跳。
+            for (Map.Entry<View, AvoidState> e
+                    : new ArrayList<>(avoidanceHidden.entrySet())) {
+                AvoidState st = e.getValue();
+                if (st != null && st.targetHidden && st.origBounds != null
+                        && Rect.intersects(st.origBounds, capsule)) {
+                    desired.add(e.getKey());
                 }
             }
-            // 整組隱藏相交的（已隱藏的重新壓 alpha=0，防系統改回）
+            // 不再相交的：平滑滑回 + 淡入（只在狀態翻轉時啟動動畫）
+            for (View unit : new ArrayList<>(avoidanceHidden.keySet())) {
+                AvoidState st = avoidanceHidden.get(unit);
+                if (unit == null || st == null) continue;
+                if (!desired.contains(unit) && st.targetHidden) {
+                    st.targetHidden = false;
+                    animateAvoidance(unit, st, false, capsule);
+                }
+            }
+            // 整組平滑避讓相交的（只在狀態翻轉時啟動動畫，輪詢不重啟）
             StringBuilder names = new StringBuilder();
             for (View unit : desired) {
-                if (!avoidanceHidden.containsKey(unit)) {
-                    avoidanceHidden.put(unit, unit.getAlpha());
+                AvoidState st = avoidanceHidden.get(unit);
+                if (st == null) {
+                    st = new AvoidState();
+                    st.origAlpha = unit.getAlpha();
+                    st.origTx = unit.getTranslationX();
+                    st.origScaleX = unit.getScaleX();
+                    st.origScaleY = unit.getScaleY();
+                    st.origBounds = screenBounds(unit);
+                    avoidanceHidden.put(unit, st);
                 }
-                if (unit.getAlpha() != 0f) unit.setAlpha(0f);
+                if (!st.targetHidden) {
+                    st.targetHidden = true;
+                    animateAvoidance(unit, st, true, capsule);
+                }
                 if (names.length() > 0) names.append(',');
                 names.append(viewName(unit));
             }
@@ -617,20 +653,84 @@ public class ModuleEntry implements IXposedHookLoadPackage {
         }
     }
 
-    private static void restoreAvoidanceHidden(String reason) {
-        if (avoidanceHidden.isEmpty()) return;
-        for (Map.Entry<View, Float> e
-                : new ArrayList<>(avoidanceHidden.entrySet())) {
+    /**
+     * 平滑避讓動畫：隱藏時向遠離膠囊中心方向滑移 + 縮小 + 淡出，
+     * 恢復時滑回原位 + 淡入。300ms 減速，接近原生讓位感，不閃現。
+     */
+    private static void animateAvoidance(View unit, AvoidState st,
+                                         boolean hide, Rect capsule) {
+        try {
+            unit.animate().cancel();
+            if (hide) {
+                Rect b = st.origBounds != null ? st.origBounds : screenBounds(unit);
+                float unitCx = (b.left + b.right) / 2f;
+                float capsuleCx = (capsule.left + capsule.right) / 2f;
+                int overlap = Math.min(b.right, capsule.right)
+                        - Math.max(b.left, capsule.left);
+                float shift = Math.min(dp(48f), Math.max(dp(10f), overlap + dp(6f)));
+                float targetTx = st.origTx + (unitCx < capsuleCx ? -shift : shift);
+                unit.animate()
+                        .alpha(0f)
+                        .translationX(targetTx)
+                        .scaleX(st.origScaleX * 0.82f)
+                        .scaleY(st.origScaleY * 0.82f)
+                        .setDuration(AVOID_ANIM_MS)
+                        .setInterpolator(new DecelerateInterpolator(1.6f))
+                        .start();
+            } else {
+                unit.animate()
+                        .alpha(st.origAlpha)
+                        .translationX(st.origTx)
+                        .scaleX(st.origScaleX)
+                        .scaleY(st.origScaleY)
+                        .setDuration(AVOID_ANIM_MS)
+                        .setInterpolator(new DecelerateInterpolator(1.6f))
+                        .withEndAction(() -> {
+                            // 動畫完成且仍是恢復目標才清狀態；
+                            // 中途又被壓（targetHidden 翻回）則保留。
+                            AvoidState cur = avoidanceHidden.get(unit);
+                            if (cur == st && !st.targetHidden) {
+                                avoidanceHidden.remove(unit);
+                            }
+                        })
+                        .start();
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "icon avoidance animate failed", t);
+            // 動畫失敗兜底：直接落到目標值，絕不留半透明卡住。
             try {
-                if (e.getKey() != null && e.getValue() != null) {
-                    e.getKey().setAlpha(e.getValue());
+                unit.setAlpha(hide ? 0f : st.origAlpha);
+                if (!hide) {
+                    unit.setTranslationX(st.origTx);
+                    unit.setScaleX(st.origScaleX);
+                    unit.setScaleY(st.origScaleY);
                 }
             } catch (Throwable ignored) {
             }
         }
-        avoidanceHidden.clear();
+    }
+
+    private static void restoreAvoidanceHidden(String reason) {
+        if (avoidanceHidden.isEmpty()) return;
+        boolean any = false;
+        for (Map.Entry<View, AvoidState> e
+                : new ArrayList<>(avoidanceHidden.entrySet())) {
+            try {
+                View unit = e.getKey();
+                AvoidState st = e.getValue();
+                if (unit == null || st == null) continue;
+                if (st.targetHidden) {
+                    st.targetHidden = false;
+                    animateAvoidance(unit, st, false, new Rect());
+                    any = true;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
         lastAvoidanceLog = "";
-        Log.i(TAG, "icon avoidance restored all reason=" + reason);
+        if (any) {
+            Log.i(TAG, "icon avoidance smooth-restore all reason=" + reason);
+        }
     }
 
     /** 狀態欄窗口根 view：WindowManagerGlobal 按窗口名找，兜底矮窗口。 */
@@ -1208,9 +1308,35 @@ public class ModuleEntry implements IXposedHookLoadPackage {
                     expanded = false;
                     applyHostSettings();
                 }
-                hostView.setVisibility(visible ? View.VISIBLE : View.GONE);
-                // 每次重新顯示都置最外層，避免被期間加入的覆蓋窗口蓋住。
-                if (visible) bringHostToFront();
+                // 平滑顯隱：淡入+微放大 / 淡出後才 GONE，不瞬間閃現。
+                hostView.animate().cancel();
+                if (visible) {
+                    hostView.setAlpha(0f);
+                    hostView.setScaleX(0.92f);
+                    hostView.setScaleY(0.92f);
+                    hostView.setVisibility(View.VISIBLE);
+                    // 每次重新顯示都置最外層，避免被期間加入的覆蓋窗口蓋住。
+                    bringHostToFront();
+                    hostView.animate().alpha(1f).scaleX(1f).scaleY(1f)
+                            .setDuration(260L)
+                            .setInterpolator(new DecelerateInterpolator(1.6f))
+                            .start();
+                } else if (hostView.getVisibility() == View.VISIBLE) {
+                    hostView.animate().alpha(0f).scaleX(0.92f).scaleY(0.92f)
+                            .setDuration(220L)
+                            .setInterpolator(new DecelerateInterpolator(1.6f))
+                            .withEndAction(() -> {
+                                if (lastVisible == null || !lastVisible) {
+                                    hostView.setVisibility(View.GONE);
+                                    hostView.setAlpha(1f);
+                                    hostView.setScaleX(1f);
+                                    hostView.setScaleY(1f);
+                                }
+                            })
+                            .start();
+                } else {
+                    hostView.setVisibility(View.GONE);
+                }
                 // 避讓：顯示即藏被壓圖標整組，隱藏即全部恢復。
                 updateIconAvoidance("visibility-" + visible);
                 Log.i(TAG, "capsule visibility=" + visible + " reason=" + reason
