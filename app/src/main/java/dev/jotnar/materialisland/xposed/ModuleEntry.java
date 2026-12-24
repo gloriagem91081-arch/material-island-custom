@@ -1,6 +1,10 @@
 package dev.jotnar.materialisland.xposed;
 
+import android.app.ActivityManager;
 import android.app.Application;
+import android.app.usage.UsageEvents;
+import android.app.usage.UsageStatsManager;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.graphics.Canvas;
@@ -8,6 +12,10 @@ import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.PixelFormat;
 import android.graphics.RectF;
+import android.media.MediaMetadata;
+import android.media.session.MediaController;
+import android.media.session.MediaSessionManager;
+import android.media.session.PlaybackState;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
@@ -15,6 +23,13 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.WindowManager;
 
+import java.lang.reflect.Method;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.IdentityHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -28,9 +43,14 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
  * LSPosed 模塊入口。
  *
  * 第 1 步（完成）：骨架 + 參數橋，SystemUI/system_server 讀 island_module 鏡像 prefs。
- * 第 2 步（本版）：宿主窗口搬進 SystemUI——模塊在 SystemUI 進程內創建 overlay 窗口，
- * 按參數橋設置（offsetX/Y、wing、pillPadding、paused）繪製靜態膠囊，設置變更即時更新位置/尺寸。
- * 舊路徑（無障礙 + 通知監聽）保留作回退，不刪、不改；播放/通知/系統功能後續步驟逐個切換。
+ * 第 2 步（完成）：宿主窗口搬進 SystemUI——模塊在 SystemUI 進程內創建 overlay 窗口，
+ * 按參數橋設置（offsetX/Y、wing、pillPadding、paused）繪製膠囊，設置變更即時更新位置/尺寸。
+ * 第 3 步（本版）：播放與前台隱藏——SystemUI 內以 MediaSessionManager 接媒體會話
+ * （SystemUI 持 MEDIA_CONTENT_CONTROL，listener 傳 null），前台包名以
+ * ActivityTaskManager 反射為主、UsageStats/進程列表兜底，替代無障礙偵測。
+ * 顯隱規則：後台播放顯示；播放應用在前台且 hideMediaWhenAppOpen 時隱藏；
+ * 暫停/停止/無會話隱藏；paused 或 media 關閉隱藏；blockedApps 不顯示。
+ * 舊路徑（無障礙 + 通知監聽）保留作回退，不刪、不改；通知/系統功能後續步驟逐個切換。
  * 所有宿主操作包 try/catch，失敗只打日誌，絕不拖垮 SystemUI。
  */
 public class ModuleEntry implements IXposedHookLoadPackage {
@@ -47,6 +67,51 @@ public class ModuleEntry implements IXposedHookLoadPackage {
     private static WindowManager hostWm;
     private static HostView hostView;
     private static WindowManager.LayoutParams hostParams;
+
+    // 第 3 步狀態：媒體會話、前台包名、顯隱評估。
+    private static final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private static MediaSessionManager mediaSessionManager;
+    private static final Map<MediaController, MediaController.Callback> mediaCallbacks =
+            new IdentityHashMap<>();
+    private static String playingPkg;
+    private static String foregroundPkg;
+    private static Boolean lastVisible;
+    private static boolean monitorStarted;
+
+    private static final MediaSessionManager.OnActiveSessionsChangedListener sessionsListener =
+            controllers -> {
+                attachSessions(controllers);
+                evaluateVisibility("sessions-changed");
+            };
+
+    /** 輪詢兜底：會話回調可能漏發、前台變化無回調，1 秒評估一次。 */
+    private static final Runnable pollRunnable = new Runnable() {
+        @Override
+        public void run() {
+            try {
+                if (mediaSessionManager != null) {
+                    attachSessions(mediaSessionManager.getActiveSessions(null));
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "media sessions poll failed", t);
+            }
+            foregroundPkg = detectForegroundPkg();
+            evaluateVisibility("poll");
+            mainHandler.postDelayed(this, 1000L);
+        }
+    };
+
+    /** 顯示時波形動畫：150ms 重繪一次，隱藏時空轉不重繪。 */
+    private static final Runnable waveRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (hostView != null && hostView.getVisibility() == View.VISIBLE) {
+                hostView.advanceWave();
+                hostView.invalidate();
+            }
+            mainHandler.postDelayed(this, 150L);
+        }
+    };
 
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
@@ -141,8 +206,10 @@ public class ModuleEntry implements IXposedHookLoadPackage {
         hostParams.layoutInDisplayCutoutMode =
                 WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
         hostParams.setTitle("MaterialIslandHost");
-        hostView.setVisibility(s.paused ? View.GONE : View.VISIBLE);
+        // 第 3 步起由播放狀態決定顯隱，初始隱藏，等第一次評估。
+        hostView.setVisibility(View.GONE);
         hostWm.addView(hostView, hostParams);
+        startMediaMonitor(context);
         Log.i(TAG, "host window added in SystemUI: w=" + s.widthDp() + "dp h=" + s.heightDp()
                 + "dp x=" + s.offsetXDp + "dp y=" + (4f + s.offsetYDp) + "dp paused=" + s.paused);
     }
@@ -155,14 +222,232 @@ public class ModuleEntry implements IXposedHookLoadPackage {
             hostParams.height = dp(s.heightDp());
             hostParams.x = dp(s.offsetXDp);
             hostParams.y = dp(4f + s.offsetYDp);
-            hostView.setVisibility(s.paused ? View.GONE : View.VISIBLE);
             hostWm.updateViewLayout(hostView, hostParams);
+            evaluateVisibility("settings-changed");
             hostView.invalidate();
             Log.i(TAG, "host window updated: w=" + s.widthDp() + "dp h=" + s.heightDp()
                     + "dp x=" + s.offsetXDp + "dp y=" + (4f + s.offsetYDp) + "dp paused=" + s.paused);
         } catch (Throwable t) {
             Log.w(TAG, "host window update failed", t);
         }
+    }
+
+
+    // ── 第 3 步：播放狀態 + 前台隱藏 ───────────────────────────────────
+
+    private static void startMediaMonitor(Context context) {
+        if (monitorStarted) return;
+        monitorStarted = true;
+        try {
+            mediaSessionManager =
+                    (MediaSessionManager) context.getSystemService(Context.MEDIA_SESSION_SERVICE);
+            if (mediaSessionManager == null) {
+                Log.w(TAG, "media monitor: no MediaSessionManager");
+            } else {
+                // SystemUI 持 MEDIA_CONTENT_CONTROL，listener 可傳 null，
+                // 不依賴通知監聽綁定（舊路徑失效點）。
+                mediaSessionManager.addOnActiveSessionsChangedListener(
+                        sessionsListener, null, mainHandler);
+                attachSessions(mediaSessionManager.getActiveSessions(null));
+                Log.i(TAG, "media monitor started in SystemUI");
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "media monitor start failed", t);
+        }
+        foregroundPkg = detectForegroundPkg();
+        evaluateVisibility("monitor-start");
+        mainHandler.postDelayed(pollRunnable, 1000L);
+        mainHandler.postDelayed(waveRunnable, 150L);
+    }
+
+    private static void attachSessions(List<MediaController> controllers) {
+        try {
+            List<MediaController> list = controllers != null ? controllers : new ArrayList<>();
+            // 移除已消失的會話。
+            List<MediaController> stale = new ArrayList<>();
+            for (MediaController c : mediaCallbacks.keySet()) {
+                boolean alive = false;
+                for (MediaController n : list) {
+                    if (n.getSessionToken().equals(c.getSessionToken())) { alive = true; break; }
+                }
+                if (!alive) stale.add(c);
+            }
+            for (MediaController c : stale) {
+                MediaController.Callback cb = mediaCallbacks.remove(c);
+                if (cb != null) {
+                    try { c.unregisterCallback(cb); } catch (Throwable ignored) { }
+                }
+            }
+            // 新增會話掛回調，播放狀態變化即時評估。
+            for (MediaController c : list) {
+                boolean known = false;
+                for (MediaController k : mediaCallbacks.keySet()) {
+                    if (k.getSessionToken().equals(c.getSessionToken())) { known = true; break; }
+                }
+                if (known) continue;
+                MediaController.Callback cb = new MediaController.Callback() {
+                    @Override
+                    public void onPlaybackStateChanged(PlaybackState state) {
+                        evaluateVisibility("playback-state");
+                    }
+
+                    @Override
+                    public void onMetadataChanged(MediaMetadata metadata) {
+                        evaluateVisibility("metadata");
+                    }
+
+                    @Override
+                    public void onSessionDestroyed() {
+                        mediaCallbacks.remove(c);
+                        evaluateVisibility("session-destroyed");
+                    }
+                };
+                c.registerCallback(cb, mainHandler);
+                mediaCallbacks.put(c, cb);
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "attach sessions failed", t);
+        }
+    }
+
+    private static boolean isPlaying(MediaController c) {
+        PlaybackState st = c.getPlaybackState();
+        if (st == null) return false;
+        int state = st.getState();
+        return state == PlaybackState.STATE_PLAYING
+                || state == PlaybackState.STATE_BUFFERING
+                || state == PlaybackState.STATE_CONNECTING;
+    }
+
+    /** 當前正在播放、未被封鎖、帶元數據的會話包名；無則 null（暫停/停止即隱藏）。 */
+    private static String computePlayingPkg(Settings s) {
+        if (!s.media) return null;
+        for (MediaController c : mediaCallbacks.keySet()) {
+            try {
+                String pkg = c.getPackageName();
+                if (pkg == null || s.blockedApps.contains(pkg)) continue;
+                if (c.getMetadata() == null) continue;
+                if (isPlaying(c)) return pkg;
+            } catch (Throwable ignored) {
+            }
+        }
+        return null;
+    }
+
+    private static void evaluateVisibility(String reason) {
+        try {
+            if (hostView == null) return;
+            Settings s = readSettings();
+            playingPkg = computePlayingPkg(s);
+            boolean visible = !s.paused
+                    && playingPkg != null
+                    && !(s.hideMediaWhenAppOpen && playingPkg.equals(foregroundPkg));
+            if (lastVisible == null || lastVisible != visible) {
+                lastVisible = visible;
+                hostView.setVisibility(visible ? View.VISIBLE : View.GONE);
+                Log.i(TAG, "capsule visibility=" + visible + " reason=" + reason
+                        + " playing=" + playingPkg + " foreground=" + foregroundPkg
+                        + " paused=" + s.paused + " media=" + s.media
+                        + " hideWhenOpen=" + s.hideMediaWhenAppOpen);
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "evaluate visibility failed", t);
+        }
+    }
+
+    /**
+     * 前台包名偵測（替代無障礙 TYPE_WINDOW_STATE_CHANGED）。
+     * 主路徑：ActivityTaskManager.getService().getTasks 反射讀 topActivity；
+     * 兜底：UsageStats 最近前台事件、進程列表 IMPORTANCE_FOREGROUND。
+     * 忽略自身、SystemUI、輸入法，與舊無障礙邏輯一致。
+     */
+    private static String detectForegroundPkg() {
+        String pkg = foregroundViaActivityTaskManager();
+        if (pkg == null) pkg = foregroundViaUsageStats();
+        if (pkg == null) pkg = foregroundViaRunningProcesses();
+        if (pkg == null) return foregroundPkg;
+        if (SELF_PACKAGE.equals(pkg) || "com.android.systemui".equals(pkg)
+                || pkg.contains("inputmethod")) {
+            return foregroundPkg;
+        }
+        return pkg;
+    }
+
+    private static String foregroundViaActivityTaskManager() {
+        try {
+            Class<?> atmClass = Class.forName("android.app.ActivityTaskManager");
+            Method getService = atmClass.getMethod("getService");
+            Object service = getService.invoke(null);
+            if (service == null) return null;
+            for (Method m : service.getClass().getMethods()) {
+                if (!"getTasks".equals(m.getName())) continue;
+                Class<?>[] types = m.getParameterTypes();
+                Object result = null;
+                try {
+                    if (types.length == 1 && types[0] == int.class) {
+                        result = m.invoke(service, 1);
+                    } else if (types.length == 2 && types[0] == int.class
+                            && types[1] == boolean.class) {
+                        result = m.invoke(service, 1, false);
+                    } else if (types.length == 3 && types[0] == int.class
+                            && types[1] == boolean.class && types[2] == boolean.class) {
+                        result = m.invoke(service, 1, false, false);
+                    }
+                } catch (Throwable ignored) {
+                }
+                if (result instanceof List && !((List<?>) result).isEmpty()) {
+                    Object task = ((List<?>) result).get(0);
+                    Object top = task.getClass().getField("topActivity").get(task);
+                    if (top instanceof ComponentName) {
+                        return ((ComponentName) top).getPackageName();
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private static String foregroundViaUsageStats() {
+        try {
+            if (hostContext == null) return null;
+            UsageStatsManager usm = (UsageStatsManager)
+                    hostContext.getSystemService(Context.USAGE_STATS_SERVICE);
+            if (usm == null) return null;
+            long now = System.currentTimeMillis();
+            UsageEvents events = usm.queryEvents(now - 60_000L, now);
+            if (events == null) return null;
+            UsageEvents.Event event = new UsageEvents.Event();
+            String pkg = null;
+            while (events.hasNextEvent()) {
+                events.getNextEvent(event);
+                if (event.getEventType() == UsageEvents.Event.MOVE_TO_FOREGROUND) {
+                    pkg = event.getPackageName();
+                }
+            }
+            return pkg;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static String foregroundViaRunningProcesses() {
+        try {
+            if (hostContext == null) return null;
+            ActivityManager am = (ActivityManager)
+                    hostContext.getSystemService(Context.ACTIVITY_SERVICE);
+            if (am == null) return null;
+            List<ActivityManager.RunningAppProcessInfo> procs = am.getRunningAppProcesses();
+            if (procs == null) return null;
+            for (ActivityManager.RunningAppProcessInfo p : procs) {
+                if (p.importance == ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND
+                        && p.processName != null && !p.processName.contains(":")) {
+                    return p.processName;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
     }
 
     private static int dp(float value) {
@@ -184,6 +469,10 @@ public class ModuleEntry implements IXposedHookLoadPackage {
             s.pillPaddingDp = floatField(json, "pillPaddingDp", s.pillPaddingDp);
             s.wingDp = floatField(json, "wingDp", s.wingDp);
             s.paused = boolField(json, "paused", s.paused);
+            s.media = boolField(json, "media", s.media);
+            s.hideMediaWhenAppOpen =
+                    boolField(json, "hideMediaWhenAppOpen", s.hideMediaWhenAppOpen);
+            s.blockedApps = stringSetField(json, "blockedApps");
         } catch (Throwable t) {
             Log.w(TAG, "host settings parse failed, using defaults", t);
         }
@@ -209,12 +498,27 @@ public class ModuleEntry implements IXposedHookLoadPackage {
         return m.find() ? Boolean.parseBoolean(m.group(1)) : fallback;
     }
 
+    private static Set<String> stringSetField(String json, String key) {
+        Set<String> out = new HashSet<>();
+        Matcher section = Pattern.compile(
+                "\"" + Pattern.quote(key) + "\"\\s*:\\s*\\[(.*?)\\]",
+                Pattern.DOTALL).matcher(json);
+        if (section.find()) {
+            Matcher item = Pattern.compile("\"([^\"]+)\"").matcher(section.group(1));
+            while (item.find()) out.add(item.group(1));
+        }
+        return out;
+    }
+
     private static final class Settings {
         float offsetXDp = 0f;
         float offsetYDp = 0f;
         float pillPaddingDp = 5f;
         float wingDp = 68f;
         boolean paused = false;
+        boolean media = true;
+        boolean hideMediaWhenAppOpen = true;
+        Set<String> blockedApps = new HashSet<>();
 
         /** 兩翼 + 中央攝像頭區（約 36dp），與舊膠囊緊湊形態同量級。 */
         float widthDp() {
@@ -226,11 +530,16 @@ public class ModuleEntry implements IXposedHookLoadPackage {
         }
     }
 
-    /** 靜態膠囊繪製：第 2 步最小可見版本，黑膠囊 + 中央五根細線（波形佔位）。 */
+    /** 靜態膠囊繪製：第 2 步最小可見版本，黑膠囊 + 中央五根細線（播放波形）。 */
     static final class HostView extends View {
         private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint line = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private int wavePhase = 0;
+
+        void advanceWave() {
+            wavePhase = (wavePhase + 1) % 12;
+        }
 
         HostView(Context context) {
             super(context);
@@ -252,10 +561,15 @@ public class ModuleEntry implements IXposedHookLoadPackage {
             float radius = h / 2f;
             canvas.drawRoundRect(rect, radius, radius, fill);
             canvas.drawRoundRect(rect, radius, radius, stroke);
-            // 中央五根細線，高度遞增再遞減，作播放波形的靜態佔位。
+            // 中央五根細線，高度遞增再遞減，播放時跳動。
             float cx = w / 2f;
             float cy = h / 2f;
-            float[] heights = {0.30f, 0.55f, 0.80f, 0.55f, 0.30f};
+            float[] base = {0.30f, 0.55f, 0.80f, 0.55f, 0.30f};
+            float[] heights = new float[base.length];
+            for (int i = 0; i < base.length; i++) {
+                double wave = Math.sin((wavePhase + i * 2) * Math.PI / 6.0);
+                heights[i] = (float) Math.max(0.18, Math.min(0.85, base[i] + wave * 0.18));
+            }
             float gap = dp(5f);
             for (int i = 0; i < heights.length; i++) {
                 float x = cx + (i - 2) * gap;
