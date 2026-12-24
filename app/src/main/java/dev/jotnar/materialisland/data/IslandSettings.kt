@@ -318,7 +318,7 @@ object SettingsStore {
         // 一次性遷移：舊位置有參數且未遷移過，就以舊參數為準並刪舊檔。
         val legacyJson = readLegacySettingsJson(context)
         if (legacyJson != null && prefs.getString("legacy_migrated", null) == null) {
-            _flow.value = decode(legacyJson)
+            _flow.value = decode(legacyJson) ?: IslandSettings()
             prefs.edit()
                 .putString(KEY, legacyJson)
                 .putString("legacy_migrated", "1")
