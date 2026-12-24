@@ -23,7 +23,9 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.WindowManager;
 
+import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
@@ -89,6 +91,13 @@ public class ModuleEntry implements IXposedHookLoadPackage {
             new IdentityHashMap<>();
     private static String playingPkg;
     private static String foregroundPkg;
+    // 即時前台事件監聽器（Proxy 實作隱藏 AIDL 接口），靜態持有防 GC。
+    private static Object processObserver;
+    private static Object taskStackListener;
+    // ActivityTaskManager 反射快取，避免快速輪詢每次重查。
+    private static Object atmService;
+    private static Method atmGetTasks;
+    private static boolean burstScheduled;
     private static Boolean lastVisible;
     private static boolean monitorStarted;
 
@@ -98,7 +107,7 @@ public class ModuleEntry implements IXposedHookLoadPackage {
                 evaluateVisibility("sessions-changed");
             };
 
-    /** 輪詢兜底：會話回調可能漏發、前台變化無回調，1 秒評估一次。 */
+    /** 媒體會話輪詢兜底：回調可能漏發，1 秒評估一次。 */
     private static final Runnable pollRunnable = new Runnable() {
         @Override
         public void run() {
@@ -115,6 +124,44 @@ public class ModuleEntry implements IXposedHookLoadPackage {
             if (h != null) h.postDelayed(this, 1000L);
         }
     };
+
+    /**
+     * 快速前台輪詢兜底：播放中每 120ms 查一次前台，讓滑出瞬間就跳出，
+     * 不等應用完全退出。未播放時膠囊本來就隱藏，降回 1 秒省電。
+     * 主路徑是 ProcessObserver/TaskStackListener 事件即時觸發，這裡只兜底。
+     */
+    private static final Runnable fastForegroundRunnable = new Runnable() {
+        @Override
+        public void run() {
+            String before = foregroundPkg;
+            foregroundPkg = detectForegroundPkg();
+            if (before == null ? foregroundPkg != null : !before.equals(foregroundPkg)) {
+                evaluateVisibility("fast-poll");
+            }
+            Handler h = mainHandler();
+            if (h != null) h.postDelayed(this, playingPkg != null ? 120L : 1000L);
+        }
+    };
+
+    /** 事件觸發的即時檢查：立刻查一次，轉場未穩再補查幾次跟手勢。 */
+    private static void scheduleForegroundBurst(String reason) {
+        Handler h = mainHandler();
+        if (h == null) return;
+        h.post(() -> {
+            foregroundPkg = detectForegroundPkg();
+            evaluateVisibility(reason);
+        });
+        if (burstScheduled) return;
+        burstScheduled = true;
+        long[] delays = {60L, 150L, 350L};
+        for (long d : delays) {
+            h.postDelayed(() -> {
+                foregroundPkg = detectForegroundPkg();
+                evaluateVisibility(reason + "-burst");
+            }, d);
+        }
+        h.postDelayed(() -> burstScheduled = false, 400L);
+    }
 
     /** 顯示時波形動畫：150ms 重繪一次，隱藏時空轉不重繪。 */
     private static final Runnable waveRunnable = new Runnable() {
@@ -271,15 +318,140 @@ public class ModuleEntry implements IXposedHookLoadPackage {
         } catch (Throwable t) {
             Log.w(TAG, "media monitor start failed", t);
         }
+        registerForegroundListeners();
         foregroundPkg = detectForegroundPkg();
         evaluateVisibility("monitor-start");
         Handler h = mainHandler();
         if (h != null) {
             h.postDelayed(pollRunnable, 1000L);
+            h.postDelayed(fastForegroundRunnable, 120L);
             h.postDelayed(waveRunnable, 150L);
         } else {
             Log.w(TAG, "media monitor: main looper not ready, polling not started");
         }
+    }
+
+
+    /**
+     * 即時前台事件：替代無障礙 TYPE_WINDOW_STATE_CHANGED 的跟手響應。
+     * ProcessObserver.onForegroundActivitiesChanged 在 Activity 前後台切換當下觸發
+     * （手勢滑出開始、桌面接管前台時），TaskStackListener 在任務棧變化時觸發；
+     * 兩者都經反射 Proxy 實作隱藏 AIDL 接口，失敗只打日誌，靠快速輪詢兜底。
+     */
+    private static void registerForegroundListeners() {
+        // IProcessObserver：前台 Activity 變化即時通知，uid 可直接映射包名。
+        try {
+            Class<?> observerClass = Class.forName("android.app.IProcessObserver");
+            InvocationHandler handler = (proxy, method, args) -> {
+                try {
+                    if ("onForegroundActivitiesChanged".equals(method.getName())
+                            && args != null && args.length == 3
+                            && Boolean.TRUE.equals(args[2])) {
+                        int uid = (Integer) args[1];
+                        String pkg = pkgForUid(uid);
+                        if (pkg != null && !SELF_PACKAGE.equals(pkg)
+                                && !"com.android.systemui".equals(pkg)
+                                && !pkg.contains("inputmethod")) {
+                            foregroundPkg = pkg;
+                            Handler h = mainHandler();
+                            if (h != null) h.post(() -> evaluateVisibility("process-observer"));
+                        }
+                        scheduleForegroundBurst("process-observer");
+                    }
+                } catch (Throwable ignored) {
+                }
+                return defaultReturn(method.getReturnType());
+            };
+            processObserver = Proxy.newProxyInstance(
+                    ModuleEntry.class.getClassLoader(),
+                    new Class<?>[]{observerClass}, handler);
+            Class<?> amClass = Class.forName("android.app.ActivityManager");
+            Object amService = amClass.getMethod("getService").invoke(null);
+            Method register = null;
+            for (Method m : amService.getClass().getMethods()) {
+                if ("registerProcessObserver".equals(m.getName())
+                        && m.getParameterTypes().length == 1) {
+                    register = m;
+                    break;
+                }
+            }
+            if (register != null) {
+                register.invoke(amService, processObserver);
+                Log.i(TAG, "process observer registered");
+            } else {
+                Log.w(TAG, "process observer: register method not found");
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "process observer register failed", t);
+        }
+        // ITaskStackListener：任務棧/前台任務變化即時通知。
+        try {
+            Class<?> listenerClass = Class.forName("android.app.ITaskStackListener");
+            InvocationHandler handler = (proxy, method, args) -> {
+                String name = method.getName();
+                if (name.startsWith("onTask") || name.startsWith("onActivity")) {
+                    scheduleForegroundBurst("task-stack");
+                }
+                return defaultReturn(method.getReturnType());
+            };
+            taskStackListener = Proxy.newProxyInstance(
+                    ModuleEntry.class.getClassLoader(),
+                    new Class<?>[]{listenerClass}, handler);
+            Object service = atmService();
+            Method register = null;
+            if (service != null) {
+                for (Method m : service.getClass().getMethods()) {
+                    if ("registerTaskStackListener".equals(m.getName())
+                            && m.getParameterTypes().length == 1) {
+                        register = m;
+                        break;
+                    }
+                }
+            }
+            if (register != null) {
+                register.invoke(service, taskStackListener);
+                Log.i(TAG, "task stack listener registered");
+            } else {
+                Log.w(TAG, "task stack listener: register method not found");
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "task stack listener register failed", t);
+        }
+    }
+
+    private static Object defaultReturn(Class<?> type) {
+        if (!type.isPrimitive() || type == void.class) return null;
+        if (type == boolean.class) return false;
+        if (type == char.class) return (char) 0;
+        if (type == byte.class) return (byte) 0;
+        if (type == short.class) return (short) 0;
+        if (type == int.class) return 0;
+        if (type == long.class) return 0L;
+        if (type == float.class) return 0f;
+        if (type == double.class) return 0d;
+        return null;
+    }
+
+    private static String pkgForUid(int uid) {
+        try {
+            if (hostContext == null) return null;
+            String[] pkgs = hostContext.getPackageManager().getPackagesForUid(uid);
+            if (pkgs != null && pkgs.length == 1) return pkgs[0];
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private static Object atmService() {
+        try {
+            if (atmService == null) {
+                Class<?> atmClass = Class.forName("android.app.ActivityTaskManager");
+                atmService = atmClass.getMethod("getService").invoke(null);
+            }
+        } catch (Throwable ignored) {
+            atmService = null;
+        }
+        return atmService;
     }
 
     private static void attachSessions(List<MediaController> controllers) {
@@ -397,35 +569,38 @@ public class ModuleEntry implements IXposedHookLoadPackage {
 
     private static String foregroundViaActivityTaskManager() {
         try {
-            Class<?> atmClass = Class.forName("android.app.ActivityTaskManager");
-            Method getService = atmClass.getMethod("getService");
-            Object service = getService.invoke(null);
+            Object service = atmService();
             if (service == null) return null;
-            for (Method m : service.getClass().getMethods()) {
-                if (!"getTasks".equals(m.getName())) continue;
-                Class<?>[] types = m.getParameterTypes();
-                Object result = null;
-                try {
-                    if (types.length == 1 && types[0] == int.class) {
-                        result = m.invoke(service, 1);
-                    } else if (types.length == 2 && types[0] == int.class
-                            && types[1] == boolean.class) {
-                        result = m.invoke(service, 1, false);
-                    } else if (types.length == 3 && types[0] == int.class
-                            && types[1] == boolean.class && types[2] == boolean.class) {
-                        result = m.invoke(service, 1, false, false);
+            if (atmGetTasks == null) {
+                for (Method m : service.getClass().getMethods()) {
+                    if (!"getTasks".equals(m.getName())) continue;
+                    Class<?>[] types = m.getParameterTypes();
+                    if (types.length >= 1 && types.length <= 3 && types[0] == int.class) {
+                        atmGetTasks = m;
+                        break;
                     }
-                } catch (Throwable ignored) {
                 }
-                if (result instanceof List && !((List<?>) result).isEmpty()) {
-                    Object task = ((List<?>) result).get(0);
-                    Object top = task.getClass().getField("topActivity").get(task);
-                    if (top instanceof ComponentName) {
-                        return ((ComponentName) top).getPackageName();
-                    }
+                if (atmGetTasks == null) return null;
+            }
+            Class<?>[] types = atmGetTasks.getParameterTypes();
+            Object result;
+            if (types.length == 1) {
+                result = atmGetTasks.invoke(service, 1);
+            } else if (types.length == 2) {
+                result = atmGetTasks.invoke(service, 1, false);
+            } else {
+                result = atmGetTasks.invoke(service, 1, false, false);
+            }
+            if (result instanceof List && !((List<?>) result).isEmpty()) {
+                Object task = ((List<?>) result).get(0);
+                Object top = task.getClass().getField("topActivity").get(task);
+                if (top instanceof ComponentName) {
+                    return ((ComponentName) top).getPackageName();
                 }
             }
         } catch (Throwable ignored) {
+            atmService = null;
+            atmGetTasks = null;
         }
         return null;
     }
