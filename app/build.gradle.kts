@@ -38,7 +38,19 @@ android {
     val uploadProps = rootProject.file("../material-island-keys/upload.properties")
         .takeIf { it.exists() }
         ?.let { f -> Properties().apply { f.inputStream().use { load(it) } } }
+    // 固定簽名（CI 注入）：foss 原用 debug 簽名，CI 每次生成的 debug key 都不同，
+    // 新包無法覆蓋安裝。CI 把固定 keystore 解碼到 signing/fixed.p12 並以環境變量給密碼時，
+    // foss 改用固定簽名；本地無此文件時行為與原來一致（debug）。
+    val fixedKeystore = rootProject.file("signing/fixed.p12").takeIf { it.exists() }
     signingConfigs {
+        if (fixedKeystore != null) create("fixed") {
+            storeFile = fixedKeystore
+            storeType = "PKCS12"
+            storePassword = System.getenv("FIXED_KEYSTORE_PASSWORD")
+            keyAlias = System.getenv("FIXED_KEY_ALIAS") ?: "materialisland"
+            keyPassword = System.getenv("FIXED_KEY_PASSWORD")
+                ?: System.getenv("FIXED_KEYSTORE_PASSWORD")
+        }
         if (uploadProps != null) create("upload") {
             storeFile = file(uploadProps.getProperty("storeFile"))
             storePassword = uploadProps.getProperty("storePassword")
@@ -56,7 +68,8 @@ android {
         create("foss") {
             dimension = "store"
             buildConfigField("boolean", "SELF_UPDATE", "true")
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.findByName("fixed")
+                ?: signingConfigs.getByName("debug")
         }
         // Igual que foss, pero para F-Droid: lo compila y firma F-Droid, y es F-Droid quien la actualiza.
         create("fdroid") {
@@ -118,6 +131,9 @@ dependencies {
     // Shizuku (opcional): da a la app los permisos de ADB sin ordenador. Apache 2.0.
     implementation("dev.rikka.shizuku:api:13.1.5")
     implementation("dev.rikka.shizuku:provider:13.1.5")
+
+    // LSPosed/Xposed API：compileOnly，運行時由框架提供，絕不打包進 dex。
+    compileOnly("de.robv.android.xposed:api:82")
 
     testImplementation("junit:junit:4.13.2")
 
