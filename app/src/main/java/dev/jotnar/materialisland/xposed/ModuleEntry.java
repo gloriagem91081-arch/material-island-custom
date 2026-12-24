@@ -4,8 +4,11 @@ import android.app.ActivityManager;
 import android.app.Application;
 import android.app.usage.UsageEvents;
 import android.app.usage.UsageStatsManager;
+import android.content.BroadcastReceiver;
 import android.content.ComponentName;
 import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.graphics.Canvas;
 import android.graphics.Color;
@@ -41,6 +44,7 @@ import java.util.regex.Pattern;
 
 import de.robv.android.xposed.IXposedHookLoadPackage;
 import de.robv.android.xposed.XC_MethodHook;
+import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.XSharedPreferences;
 import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
@@ -110,6 +114,16 @@ public class ModuleEntry implements IXposedHookLoadPackage {
     // 超時後 topActivity 已切到桌面，覆寫自然失效。
     private static String fgActivitiesOffPkg;
     private static long fgActivitiesOffAtMs;
+    // Recents 手勢覆寫（最早信號）：桌面滑出時 launcher 呼叫 system_server 的
+    // ActivityTaskManagerService.startRecentsActivity，應用脫離全屏開始縮小的
+    // 那一刻就觸發，比 ProcessObserver（完全進入最近任務才報 foreground=false）
+    // 早整個轉場。system_server 側 hook 後廣播到 SystemUI，這裡收到即覆寫顯示；
+    // onAnimationFinished(toHome=false)/cancel = 滑回全屏，立刻清覆寫藏起。
+    private static final String ACTION_RECENTS_EVENT =
+            "dev.jotnar.materialisland.RECENTS_EVENT";
+    private static boolean recentsGestureActive;
+    private static long recentsGestureAtMs;
+    private static BroadcastReceiver recentsReceiver;
     // ActivityTaskManager 反射快取，避免快速輪詢每次重查。
     private static Object atmService;
     private static Method atmGetTasks;
@@ -221,6 +235,114 @@ public class ModuleEntry implements IXposedHookLoadPackage {
 
         if ("com.android.systemui".equals(pkg)) {
             installHostHook(lpparam.classLoader);
+        } else if ("android".equals(pkg)) {
+            installRecentsHooks(lpparam.classLoader);
+        }
+    }
+
+    // ── Recents 手勢最早信號（system_server 側）────────────────────────
+    // 類/方法名已在工具機 services.jar classes2.dex 核實（Android 12 MIUI）：
+    // ActivityTaskManagerService.startRecentsActivity(Intent,long,IRecentsAnimationRunner)
+    // RecentsAnimation.startRecentsActivity(IRecentsAnimationRunner,long[,...])
+    // RecentsAnimation.onAnimationFinished(int,boolean toHome)
+    // RecentsAnimationController.initialize/startAnimation/cancelAnimation
+    // 多點 hook 互為備援，任一觸發即廣播，SystemUI 側去重；全部 try/catch。
+    private static void installRecentsHooks(ClassLoader classLoader) {
+        hookAll(classLoader, "com.android.server.wm.ActivityTaskManagerService",
+                "startRecentsActivity", param -> sendRecentsEvent("start-atms"));
+        hookAll(classLoader, "com.android.server.wm.RecentsAnimation",
+                "startRecentsActivity", param -> sendRecentsEvent("start-recents"));
+        hookAll(classLoader, "com.android.server.wm.RecentsAnimationController",
+                "initialize", param -> sendRecentsEvent("start-init"));
+        hookAll(classLoader, "com.android.server.wm.RecentsAnimationController",
+                "startAnimation", param -> sendRecentsEvent("start-anim"));
+        hookAll(classLoader, "com.android.server.wm.RecentsAnimation",
+                "onAnimationFinished", param -> {
+                    boolean toHome = param.args != null && param.args.length >= 2
+                            && Boolean.TRUE.equals(param.args[1]);
+                    sendRecentsEvent(toHome ? "end-home" : "end-app");
+                });
+        hookAll(classLoader, "com.android.server.wm.RecentsAnimationController",
+                "cancelAnimation", param -> sendRecentsEvent("cancel"));
+        Log.i(TAG, "recents hooks installed in system_server");
+    }
+
+    private interface HookAction {
+        void run(XC_MethodHook.MethodHookParam param);
+    }
+
+    private static void hookAll(ClassLoader classLoader, String className,
+                                String methodName, HookAction action) {
+        try {
+            Class<?> clazz = Class.forName(className, false, classLoader);
+            XposedBridge.hookAllMethods(clazz, methodName, new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    try {
+                        action.run(param);
+                    } catch (Throwable t) {
+                        Log.w(TAG, "recents hook action failed " + methodName, t);
+                    }
+                }
+            });
+            Log.i(TAG, "recents hook ok " + className + "." + methodName);
+        } catch (Throwable t) {
+            Log.w(TAG, "recents hook failed " + className + "." + methodName, t);
+        }
+    }
+
+    /** system_server → SystemUI：前台廣播，應用一脫離全屏就送達。 */
+    private static void sendRecentsEvent(String event) {
+        try {
+            Log.i(TAG, "recents event " + event);
+            Class<?> atClass = Class.forName("android.app.ActivityThread");
+            Object app = atClass.getMethod("currentApplication").invoke(null);
+            if (!(app instanceof Context)) return;
+            Intent intent = new Intent(ACTION_RECENTS_EVENT);
+            intent.setPackage("com.android.systemui");
+            intent.putExtra("event", event);
+            intent.addFlags(Intent.FLAG_RECEIVER_FOREGROUND);
+            ((Context) app).sendBroadcast(intent);
+        } catch (Throwable t) {
+            Log.w(TAG, "recents event broadcast failed " + event, t);
+        }
+    }
+
+    /** SystemUI 側接收：手勢開始立刻覆寫顯示，滑回全屏立刻藏起。 */
+    private static void registerRecentsReceiver(Context context) {
+        if (recentsReceiver != null) return;
+        try {
+            recentsReceiver = new BroadcastReceiver() {
+                @Override
+                public void onReceive(Context ctx, Intent intent) {
+                    String event = intent.getStringExtra("event");
+                    Log.i(TAG, "recents event received " + event
+                            + " playing=" + playingPkg + " foreground=" + foregroundPkg);
+                    if (event == null) return;
+                    if (event.startsWith("start")) {
+                        recentsGestureActive = true;
+                        recentsGestureAtMs = System.currentTimeMillis();
+                    } else if ("end-home".equals(event)) {
+                        recentsGestureActive = false;
+                        // 轉場尾段 topActivity 可能還指播放應用，沿用離開前台覆寫防閃爍。
+                        if (playingPkg != null) {
+                            fgActivitiesOffPkg = playingPkg;
+                            fgActivitiesOffAtMs = System.currentTimeMillis();
+                        }
+                    } else {
+                        // end-app / cancel：滑回全屏，立刻藏起。
+                        recentsGestureActive = false;
+                        fgActivitiesOffPkg = null;
+                        if (playingPkg != null) foregroundPkg = playingPkg;
+                    }
+                    evaluateVisibility("recents-" + event);
+                }
+            };
+            context.registerReceiver(recentsReceiver,
+                    new IntentFilter(ACTION_RECENTS_EVENT), null, mainHandler());
+            Log.i(TAG, "recents receiver registered in SystemUI");
+        } catch (Throwable t) {
+            Log.w(TAG, "recents receiver register failed", t);
         }
     }
 
@@ -335,6 +457,7 @@ public class ModuleEntry implements IXposedHookLoadPackage {
             Log.w(TAG, "media monitor start failed", t);
         }
         registerForegroundListeners();
+        registerRecentsReceiver(context);
         foregroundPkg = detectForegroundPkg();
         evaluateVisibility("monitor-start");
         Handler h = mainHandler();
@@ -634,6 +757,12 @@ public class ModuleEntry implements IXposedHookLoadPackage {
             boolean playingLeftForeground = playingPkg != null
                     && playingPkg.equals(fgActivitiesOffPkg)
                     && System.currentTimeMillis() - fgActivitiesOffAtMs < 5000L;
+            // Recents 手勢進行中：應用已脫離全屏開始縮小，立刻顯示，不等轉場結束。
+            // 10 秒兜底失效（之後前台已是桌面/最近任務，靠常規判定維持顯示）。
+            if (recentsGestureActive
+                    && System.currentTimeMillis() - recentsGestureAtMs < 10000L) {
+                playingLeftForeground = true;
+            }
             boolean visible = !s.paused
                     && playingPkg != null
                     && !(s.hideMediaWhenAppOpen && playingPkg.equals(foregroundPkg)
