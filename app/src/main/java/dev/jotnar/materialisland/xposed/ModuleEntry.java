@@ -16,8 +16,12 @@ import android.media.MediaMetadata;
 import android.media.session.MediaController;
 import android.media.session.MediaSessionManager;
 import android.media.session.PlaybackState;
+import android.os.Binder;
 import android.os.Handler;
+import android.os.IBinder;
 import android.os.Looper;
+import android.os.Parcel;
+import android.os.RemoteException;
 import android.util.Log;
 import android.view.Gravity;
 import android.view.View;
@@ -92,8 +96,20 @@ public class ModuleEntry implements IXposedHookLoadPackage {
     private static String playingPkg;
     private static String foregroundPkg;
     // 即時前台事件監聽器（Proxy 實作隱藏 AIDL 接口），靜態持有防 GC。
+    // Proxy 的 asBinder() 必須返回真 Binder：系統側註冊時 writeStrongInterface
+    // 取 asBinder() 傳遞，返回 null 會令 system_server 收到空 binder，
+    // registerProcessObserver 直接 NPE、TaskStackListener 則靜默註冊了個空殼，
+    // 兩條事件路徑都等於沒接上，只剩輪詢等 topActivity 變化（完全退出才跳）。
     private static Object processObserver;
     private static Object taskStackListener;
+    private static CallbackBinder processObserverBinder;
+    private static CallbackBinder taskStackBinder;
+    // 滑出瞬間覆寫：ProcessObserver 報告播放應用 foregroundActivities=false 時，
+    // 轉場動畫期間 topActivity 仍是該應用，輪詢/爆發檢查會把前台改回去令膠囊遲跳。
+    // 覆寫有效期內評估時視播放應用已離開前台；收到 foreground=true 即清除，
+    // 超時後 topActivity 已切到桌面，覆寫自然失效。
+    private static String fgActivitiesOffPkg;
+    private static long fgActivitiesOffAtMs;
     // ActivityTaskManager 反射快取，避免快速輪詢每次重查。
     private static Object atmService;
     private static Method atmGetTasks;
@@ -335,30 +351,22 @@ public class ModuleEntry implements IXposedHookLoadPackage {
     /**
      * 即時前台事件：替代無障礙 TYPE_WINDOW_STATE_CHANGED 的跟手響應。
      * ProcessObserver.onForegroundActivitiesChanged 在 Activity 前後台切換當下觸發
-     * （手勢滑出開始、桌面接管前台時），TaskStackListener 在任務棧變化時觸發；
-     * 兩者都經反射 Proxy 實作隱藏 AIDL 接口，失敗只打日誌，靠快速輪詢兜底。
+     * （手勢滑出、桌面接管前台時），TaskStackListener 在任務棧變化時觸發。
+     * 兩者以 Proxy 實作隱藏 AIDL 接口供反射註冊，asBinder() 返回真 CallbackBinder，
+     * 系統側回調經 Binder.onTransact 分發（AIDL oneway 接口，事務碼按宣告順序）。
      */
     private static void registerForegroundListeners() {
         // IProcessObserver：前台 Activity 變化即時通知，uid 可直接映射包名。
         try {
+            processObserverBinder = new CallbackBinder("android.app.IProcessObserver", true);
             Class<?> observerClass = Class.forName("android.app.IProcessObserver");
             InvocationHandler handler = (proxy, method, args) -> {
-                try {
-                    if ("onForegroundActivitiesChanged".equals(method.getName())
-                            && args != null && args.length == 3
-                            && Boolean.TRUE.equals(args[2])) {
-                        int uid = (Integer) args[1];
-                        String pkg = pkgForUid(uid);
-                        if (pkg != null && !SELF_PACKAGE.equals(pkg)
-                                && !"com.android.systemui".equals(pkg)
-                                && !pkg.contains("inputmethod")) {
-                            foregroundPkg = pkg;
-                            Handler h = mainHandler();
-                            if (h != null) h.post(() -> evaluateVisibility("process-observer"));
-                        }
-                        scheduleForegroundBurst("process-observer");
-                    }
-                } catch (Throwable ignored) {
+                String name = method.getName();
+                if ("asBinder".equals(name)) return processObserverBinder;
+                if ("onForegroundActivitiesChanged".equals(name)
+                        && args != null && args.length == 3) {
+                    onForegroundActivitiesChanged(
+                            (Integer) args[0], (Integer) args[1], (Boolean) args[2]);
                 }
                 return defaultReturn(method.getReturnType());
             };
@@ -377,7 +385,8 @@ public class ModuleEntry implements IXposedHookLoadPackage {
             }
             if (register != null) {
                 register.invoke(amService, processObserver);
-                Log.i(TAG, "process observer registered");
+                Log.i(TAG, "process observer registered binder="
+                        + processObserverBinder.isBinderAlive());
             } else {
                 Log.w(TAG, "process observer: register method not found");
             }
@@ -386,8 +395,10 @@ public class ModuleEntry implements IXposedHookLoadPackage {
         }
         // ITaskStackListener：任務棧/前台任務變化即時通知。
         try {
+            taskStackBinder = new CallbackBinder("android.app.ITaskStackListener", false);
             Class<?> listenerClass = Class.forName("android.app.ITaskStackListener");
             InvocationHandler handler = (proxy, method, args) -> {
+                if ("asBinder".equals(method.getName())) return taskStackBinder;
                 String name = method.getName();
                 if (name.startsWith("onTask") || name.startsWith("onActivity")) {
                     scheduleForegroundBurst("task-stack");
@@ -410,12 +421,97 @@ public class ModuleEntry implements IXposedHookLoadPackage {
             }
             if (register != null) {
                 register.invoke(service, taskStackListener);
-                Log.i(TAG, "task stack listener registered");
+                Log.i(TAG, "task stack listener registered binder="
+                        + taskStackBinder.isBinderAlive());
             } else {
                 Log.w(TAG, "task stack listener: register method not found");
             }
         } catch (Throwable t) {
             Log.w(TAG, "task stack listener register failed", t);
+        }
+    }
+
+    /**
+     * 前台 Activity 變化（滑出手勢開始、桌面接管前台的瞬間觸發）：
+     * foreground=false 立刻記覆寫並評估，不等 topActivity 切換/動畫結束；
+     * foreground=true 更新前台包名並清覆寫，膠囊即時藏起。
+     */
+    private static void onForegroundActivitiesChanged(int pid, int uid, boolean foreground) {
+        try {
+            String pkg = pkgForUid(uid);
+            Log.i(TAG, "foreground-activities pkg=" + pkg + " uid=" + uid
+                    + " foreground=" + foreground + " playing=" + playingPkg);
+            if (pkg == null) {
+                scheduleForegroundBurst("process-observer");
+                return;
+            }
+            if (foreground) {
+                if (pkg.equals(fgActivitiesOffPkg)) fgActivitiesOffPkg = null;
+                if (!SELF_PACKAGE.equals(pkg) && !"com.android.systemui".equals(pkg)
+                        && !pkg.contains("inputmethod")) {
+                    foregroundPkg = pkg;
+                }
+            } else {
+                fgActivitiesOffPkg = pkg;
+                fgActivitiesOffAtMs = System.currentTimeMillis();
+                if (pkg.equals(foregroundPkg)) foregroundPkg = null;
+            }
+            Handler h = mainHandler();
+            if (h != null) h.post(() -> evaluateVisibility("process-observer"));
+            scheduleForegroundBurst("process-observer");
+        } catch (Throwable t) {
+            Log.w(TAG, "foreground activities handler failed", t);
+        }
+    }
+
+    /**
+     * 系統側回調的真 Binder。IProcessObserver（Android 12 AIDL 宣告順序）：
+     * 事務碼 1=onForegroundActivitiesChanged(pid,uid,foreground)，
+     * 2=onForegroundServicesChanged，3=onProcessDied，均 oneway。
+     * ITaskStackListener 不解析參數，任何事務都觸發前台爆發檢查。
+     */
+    static final class CallbackBinder extends Binder {
+        private final String descriptor;
+        private final boolean processObserverKind;
+
+        CallbackBinder(String descriptor, boolean processObserverKind) {
+            this.descriptor = descriptor;
+            this.processObserverKind = processObserverKind;
+            attachInterface(null, descriptor);
+        }
+
+        @Override
+        public String getInterfaceDescriptor() {
+            return descriptor;
+        }
+
+        @Override
+        protected boolean onTransact(int code, Parcel data, Parcel reply, int flags)
+                throws RemoteException {
+            if (code == IBinder.INTERFACE_TRANSACTION) {
+                if (reply != null) reply.writeString(descriptor);
+                return true;
+            }
+            if (code < IBinder.FIRST_CALL_TRANSACTION
+                    || code > IBinder.LAST_CALL_TRANSACTION) {
+                return super.onTransact(code, data, reply, flags);
+            }
+            try {
+                data.enforceInterface(descriptor);
+                if (processObserverKind) {
+                    if (code == IBinder.FIRST_CALL_TRANSACTION) {
+                        int pid = data.readInt();
+                        int uid = data.readInt();
+                        boolean foreground = data.readInt() != 0;
+                        onForegroundActivitiesChanged(pid, uid, foreground);
+                    }
+                } else {
+                    scheduleForegroundBurst("task-stack-binder");
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "callback binder transact failed code=" + code, t);
+            }
+            return true;
         }
     }
 
@@ -533,9 +629,15 @@ public class ModuleEntry implements IXposedHookLoadPackage {
             if (hostView == null) return;
             Settings s = readSettings();
             playingPkg = computePlayingPkg(s);
+            // 滑出覆寫：播放應用已報告 foregroundActivities=false 且在有效期內，
+            // 即使 topActivity 轉場期間仍指向它，也視為已離開前台，膠囊立刻跳出。
+            boolean playingLeftForeground = playingPkg != null
+                    && playingPkg.equals(fgActivitiesOffPkg)
+                    && System.currentTimeMillis() - fgActivitiesOffAtMs < 5000L;
             boolean visible = !s.paused
                     && playingPkg != null
-                    && !(s.hideMediaWhenAppOpen && playingPkg.equals(foregroundPkg));
+                    && !(s.hideMediaWhenAppOpen && playingPkg.equals(foregroundPkg)
+                            && !playingLeftForeground);
             if (lastVisible == null || lastVisible != visible) {
                 lastVisible = visible;
                 hostView.setVisibility(visible ? View.VISIBLE : View.GONE);
