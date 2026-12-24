@@ -89,6 +89,16 @@ public class ModuleEntry implements IXposedHookLoadPackage {
     private static WindowManager hostWm;
     private static HostView hostView;
     private static WindowManager.LayoutParams hostParams;
+    // 成功加入的窗口類型快取：每次顯示置頂時只用它重加，
+    // 不再逐級重試失敗類型（例外刷屏 + 移除/重加期間閃爍）。
+    private static int hostWindowType;
+    // 設置快取（1 秒 TTL）：onDraw 每幀讀設置會 reload prefs + 正則解析 JSON，
+    // 在 SystemUI 主線程 20fps 重複做是浪費；參數橋變更時主動失效。
+    private static volatile Settings cachedSettings;
+    private static volatile long cachedSettingsAtMs;
+    // 膠囊淡出開始時刻：淡出期間避讓圖標先不滑回，避免壓在半透明膠囊下。
+    private static long hideStartedAtMs;
+    private static long lastReaddAtMs;
 
     // 第 3 步狀態：媒體會話、前台包名、顯隱評估。
     // 懶初始化：LSPosed 在 zygote fork 階段載入入口類時主 Looper 尚不存在，
@@ -256,7 +266,7 @@ public class ModuleEntry implements IXposedHookLoadPackage {
     private static final Map<View, AvoidState> avoidanceHidden = new WeakHashMap<>();
     private static final long AVOID_ANIM_MS = 300L;
     private static String lastAvoidanceLog = "";
-    private static boolean avoidanceRootsLogged;
+    private static String lastAvoidanceRootsLog = "";
 
     /** 避讓掃描：250ms 一次，圖標出現/消失/重排後自動跟上。 */
     private static final Runnable avoidanceRunnable = new Runnable() {
@@ -264,7 +274,11 @@ public class ModuleEntry implements IXposedHookLoadPackage {
         public void run() {
             updateIconAvoidance("scan");
             Handler h = mainHandler();
-            if (h != null) h.postDelayed(this, 250L);
+            // 顯示時 250ms 跟上圖標重排；隱藏時降到 1 秒，不空轉掃描。
+            if (h != null) {
+                h.postDelayed(this,
+                        lastVisible != null && lastVisible ? 250L : 1000L);
+            }
         }
     };
 
@@ -283,6 +297,7 @@ public class ModuleEntry implements IXposedHookLoadPackage {
             bridgePrefs = new XSharedPreferences(SELF_PACKAGE, BRIDGE_PREFS);
             logBridge(bridgePrefs);
             bridgeListener = (sharedPreferences, key) -> {
+                cachedSettings = null;
                 bridgePrefs.reload();
                 logBridge(bridgePrefs);
                 if (hostView != null) {
@@ -479,18 +494,21 @@ public class ModuleEntry implements IXposedHookLoadPackage {
         Settings s = readSettings();
         Geometry g = computeGeometry(context);
         hostView = new HostView(context);
-        // 最外層：TYPE_APPLICATION_OVERLAY(2038) 是應用窗口最高層級，
-        // 高於狀態欄/導航欄面板/鎖屏(2009)/無障礙覆蓋(2032)；
-        // 再加 trusted overlay 私有旗標，令系統不把它壓到其他覆蓋層下面。
-        // 可觸摸（去掉 FLAG_NOT_TOUCHABLE）才能點開大卡片；
-        // WATCH_OUTSIDE_TOUCH 令展開後點卡片外收起，窗口外觸摸仍穿透給下層。
-        // 真因（2026-12-25 dumpsys 實證）：TYPE_APPLICATION_OVERLAY
-        // baseLayer=121000，低於 StatusBar 171000 / NotificationShade
-        // 191000 / GestureStub 281000。膠囊在狀態欄窗口下面，看得見
-        // （狀態欄透明）但點不到，觸摸只收到 ACTION_OUTSIDE。
-        // 改 TYPE_SECURE_SYSTEM_OVERLAY(2015，最高層，SystemUI 持
-        // INTERNAL_SYSTEM_WINDOW)，失敗逐級降 SYSTEM_OVERLAY(2006)、
-        // APPLICATION_OVERLAY(2038)，見 addHostViewWithFallback。
+        // 最外層 + 可觸摸（無 FLAG_NOT_TOUCHABLE）才能點開大卡片；
+        // NOT_TOUCH_MODAL + WATCH_OUTSIDE_TOUCH：窗口外觸摸穿透給下層，
+        // 同時收到 ACTION_OUTSIDE 令展開後點卡片外收起。
+        // 真因（2026-12-25 dumpsys 實證）：TYPE_APPLICATION_OVERLAY(2038)
+        // baseLayer=121000（layer 12），低於 StatusBar 171000（17）/
+        // NotificationShade 191000（19）/ GestureStub 281000（28）。
+        // 膠囊在狀態欄窗口下面，看得見（狀態欄透明）但點不到，
+        // 觸摸只收到 ACTION_OUTSIDE。
+        // 窗口類型逐級回退（layer 由高到低，見 addHostViewWithFallback）：
+        // SECURE_SYSTEM_OVERLAY 2015（26）> SYSTEM_DIALOG 2008（23）>
+        // STATUS_BAR_PANEL 2014（19，與 shade 同層、後加入在上）>
+        // SYSTEM_OVERLAY 2006（13）> APPLICATION_OVERLAY 2038（12）。
+        // 注意最後兩級仍在狀態欄下面，只是「看得見點不到」的兜底，
+        // 不是可點開的回退；成功類型會快取，置頂重加不再重試失敗級。
+        // SystemUI 持 INTERNAL_SYSTEM_WINDOW，系統窗口類型可加。
         hostParams = new WindowManager.LayoutParams(
                 dp(s.widthDp(g)), dp(s.heightDp(g)),
                 2015 /* TYPE_SECURE_SYSTEM_OVERLAY */,
@@ -527,7 +545,54 @@ public class ModuleEntry implements IXposedHookLoadPackage {
             f.setInt(p, f.getInt(p) | 0x20000000);
             Log.i(TAG, "host window trusted overlay flag set, type=" + p.type);
         } catch (Throwable t) {
-            Log.w(TAG, "trusted overlay flag failed (type still topmost 2038)", t);
+            Log.w(TAG, "trusted overlay flag failed", t);
+        }
+    }
+
+    /**
+     * 逐級嘗試窗口類型（layer 由高到低）。成功類型快取在 hostWindowType，
+     * 之後置頂重加只用快取類型；快取失效才重新逐級試。
+     * 2006/2038 在狀態欄（layer 17）下面，只是看得見的最後兜底。
+     */
+    private static void addHostViewWithFallback() {
+        if (hostWindowType != 0 && tryAddHostView(hostWindowType)) return;
+        int failedCached = hostWindowType;
+        hostWindowType = 0;
+        int[] types = {2015 /* SECURE_SYSTEM_OVERLAY, layer 26 */,
+                2008 /* SYSTEM_DIALOG, layer 23 */,
+                2014 /* STATUS_BAR_PANEL, layer 19 */,
+                2006 /* SYSTEM_OVERLAY, layer 13 */,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY /* 2038, layer 12 */};
+        for (int type : types) {
+            if (type == failedCached) continue;
+            if (tryAddHostView(type)) {
+                hostWindowType = type;
+                if (type == 2006
+                        || type == WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY) {
+                    Log.w(TAG, "host window type=" + type
+                            + " is below status bar: visible but NOT tappable");
+                }
+                return;
+            }
+        }
+        Log.w(TAG, "host window add failed for all types, capsule not attached");
+    }
+
+    private static boolean tryAddHostView(int type) {
+        try {
+            hostParams.type = type;
+            hostWm.addView(hostView, hostParams);
+            Log.i(TAG, "host window added type=" + type);
+            return true;
+        } catch (Throwable t) {
+            Log.w(TAG, "host window add type=" + type + " failed", t);
+            try {
+                if (hostView.getParent() != null) {
+                    hostWm.removeViewImmediate(hostView);
+                }
+            } catch (Throwable ignored) {
+            }
+            return false;
         }
     }
 
@@ -535,28 +600,6 @@ public class ModuleEntry implements IXposedHookLoadPackage {
      * 同層級窗口按加入順序疊放，後加入的在上面。膠囊每次由隱藏變顯示時
      * 重新加入一次，保證它在所有同層覆蓋窗口的最外層，不被後來者蓋住。
      */
-    /** 逐級嘗試窗口類型：secure system overlay > system overlay > app overlay。 */
-    private static void addHostViewWithFallback() {
-        int[] types = {2015, 2006,
-                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY};
-        for (int type : types) {
-            try {
-                hostParams.type = type;
-                hostWm.addView(hostView, hostParams);
-                Log.i(TAG, "host window added type=" + type);
-                return;
-            } catch (Throwable t) {
-                Log.w(TAG, "host window add type=" + type + " failed", t);
-                try {
-                    if (hostView.getParent() != null) {
-                        hostWm.removeViewImmediate(hostView);
-                    }
-                } catch (Throwable ignored) {
-                }
-            }
-        }
-    }
-
     private static void bringHostToFront() {
         try {
             if (hostView == null || hostWm == null || hostParams == null) return;
@@ -584,6 +627,13 @@ public class ModuleEntry implements IXposedHookLoadPackage {
             if (hostView == null || hostParams == null) return;
             if (hostView.getVisibility() != View.VISIBLE
                     || (lastVisible != null && !lastVisible)) {
+                // 淡出動畫（220ms）期間先不滑回圖標，避免圖標滑回
+                // 半透明膠囊下面重疊；掃描會在淡出後恢復。
+                if (lastVisible != null && !lastVisible
+                        && hostView.getVisibility() == View.VISIBLE
+                        && System.currentTimeMillis() - hideStartedAtMs < 260L) {
+                    return;
+                }
                 restoreAvoidanceHidden(reason);
                 return;
             }
@@ -605,10 +655,26 @@ public class ModuleEntry implements IXposedHookLoadPackage {
             // 避免滑開後掃描誤以為不相交而滑回、來回閃現橫跳。
             for (Map.Entry<View, AvoidState> e
                     : new ArrayList<>(avoidanceHidden.entrySet())) {
+                View unit = e.getKey();
                 AvoidState st = e.getValue();
-                if (st != null && st.targetHidden && st.origBounds != null
+                if (unit == null || st == null) continue;
+                if (!unit.isAttachedToWindow()) {
+                    // 圖標已被 SystemUI 移除：清狀態，不留殭屍條目。
+                    avoidanceHidden.remove(unit);
+                    continue;
+                }
+                // 刷新原始邊界：佈局可能已移動（其他圖標出現/消失重排），
+                // 用當前邊界減去避讓位移得到未避讓位置，防 stale 邊界
+                // 令圖標永久被藏或誤恢復。screenBounds 含 translation，
+                // 不含 scale，所以只校正 X 位移差。
+                if (unit.getWidth() > 0 && unit.getHeight() > 0) {
+                    Rect cur = screenBounds(unit);
+                    cur.offset(Math.round(st.origTx - unit.getTranslationX()), 0);
+                    st.origBounds = cur;
+                }
+                if (st.targetHidden && st.origBounds != null
                         && Rect.intersects(st.origBounds, capsule)) {
-                    desired.add(e.getKey());
+                    desired.add(unit);
                 }
             }
             // 不再相交的：平滑滑回 + 淡入（只在狀態翻轉時啟動動畫）
@@ -621,9 +687,19 @@ public class ModuleEntry implements IXposedHookLoadPackage {
                 }
             }
             // 整組平滑避讓相交的（只在狀態翻轉時啟動動畫，輪詢不重啟）
+            // 大單位（祖先容器）先處理，後代單位會被嵌套守衛跳過，
+            // 保證整組避讓而不是只藏子圖標。
+            List<View> desiredSorted = new ArrayList<>(desired);
+            desiredSorted.sort((a, b) -> Integer.compare(
+                    b.getWidth() * b.getHeight(), a.getWidth() * a.getHeight()));
             StringBuilder names = new StringBuilder();
-            for (View unit : desired) {
+            for (View unit : desiredSorted) {
                 AvoidState st = avoidanceHidden.get(unit);
+                if (st == null && relatedToExistingAvoidance(unit)) {
+                    // 與已避讓單位是祖先/後代關係：跳過，防嵌套狀態
+                    // 捕捉到動畫中途的 alpha/位移，恢復時卡在半透明。
+                    continue;
+                }
                 if (st == null) {
                     st = new AvoidState();
                     st.origAlpha = unit.getAlpha();
@@ -651,6 +727,28 @@ public class ModuleEntry implements IXposedHookLoadPackage {
         } catch (Throwable t) {
             Log.w(TAG, "icon avoidance failed", t);
         }
+    }
+
+    /**
+     * 與已避讓單位有祖先/後代關係的新單位不建狀態（防嵌套卡住）。
+     */
+    private static boolean relatedToExistingAvoidance(View unit) {
+        for (View existing : avoidanceHidden.keySet()) {
+            if (existing == null || existing == unit) continue;
+            if (isAncestorOf(unit, existing) || isAncestorOf(existing, unit)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isAncestorOf(View ancestor, View view) {
+        Object parent = view.getParent();
+        while (parent instanceof View) {
+            if (parent == ancestor) return true;
+            parent = ((View) parent).getParent();
+        }
+        return false;
     }
 
     /**
@@ -774,15 +872,16 @@ public class ModuleEntry implements IXposedHookLoadPackage {
                     }
                 }
             }
-            if (!avoidanceRootsLogged) {
-                avoidanceRootsLogged = true;
-                StringBuilder sb = new StringBuilder();
-                for (View r : out) {
-                    if (sb.length() > 0) sb.append(',');
-                    sb.append(viewName(r)).append(' ')
-                            .append(r.getWidth()).append('x').append(r.getHeight());
-                }
-                Log.i(TAG, "icon avoidance status roots=[" + sb + "]");
+            StringBuilder sb = new StringBuilder();
+            for (View r : out) {
+                if (sb.length() > 0) sb.append(',');
+                sb.append(viewName(r)).append(' ')
+                        .append(r.getWidth()).append('x').append(r.getHeight());
+            }
+            String rootsLog = "icon avoidance status roots=[" + sb + "]";
+            if (!rootsLog.equals(lastAvoidanceRootsLog)) {
+                lastAvoidanceRootsLog = rootsLog;
+                Log.i(TAG, rootsLog);
             }
         } catch (Throwable t) {
             Log.w(TAG, "icon avoidance find roots failed", t);
@@ -820,8 +919,11 @@ public class ModuleEntry implements IXposedHookLoadPackage {
             }
             return;
         }
+        // 已避讓單位（或其子葉子）由 origBounds 判定維持，不在這裡
+        // 重複收集，防嵌套狀態捕捉動畫中途 alpha/位移。
+        if (insideHidden || hiddenUnit) return;
         // 葉子候選：尺寸像圖標、與膠囊相交（哪怕只壓到一點）
-        if (!insideHidden && !hiddenUnit && view.getAlpha() <= 0.05f) return;
+        if (view.getAlpha() <= 0.05f) return;
         if (view.getWidth() < dp(6f) || view.getWidth() > dp(140f)) return;
         if (view.getHeight() < dp(6f) || view.getHeight() > dp(54f)) return;
         String name = viewName(view).toLowerCase();
@@ -931,7 +1033,16 @@ public class ModuleEntry implements IXposedHookLoadPackage {
                 hostParams.x = dp(g.holeCenterXDp + s.offsetXDp - s.widthDp(g) / 2f);
                 hostParams.y = dp(g.holeCenterYDp - s.heightDp(g) / 2f + s.offsetYDp);
             }
-            hostWm.updateViewLayout(hostView, hostParams);
+            try {
+                if (hostView.getParent() == null) {
+                    addHostViewWithFallback();
+                } else {
+                    hostWm.updateViewLayout(hostView, hostParams);
+                }
+            } catch (Throwable t) {
+                // 佈局更新失敗不跳過後面的顯隱評估與重繪。
+                Log.w(TAG, "host window layout update failed", t);
+            }
             // 尺寸/位置變了（展開/收起/設置）：佈局落定後重新避讓。
             Handler h = mainHandler();
             if (h != null) {
@@ -939,8 +1050,11 @@ public class ModuleEntry implements IXposedHookLoadPackage {
             }
             evaluateVisibility("settings-changed");
             hostView.invalidate();
-            Log.i(TAG, "host window updated: w=" + s.widthDp(g) + "dp h=" + s.heightDp(g)
-                    + "dp x=" + hostParams.x + "px y=" + hostParams.y + "px paused=" + s.paused);
+            float density = hostContext.getResources().getDisplayMetrics().density;
+            Log.i(TAG, "host window updated: w=" + (hostParams.width / density)
+                    + "dp h=" + (hostParams.height / density)
+                    + "dp x=" + hostParams.x + "px y=" + hostParams.y
+                    + "px expanded=" + expanded + " paused=" + s.paused);
         } catch (Throwable t) {
             Log.w(TAG, "host window update failed", t);
         }
@@ -1237,7 +1351,13 @@ public class ModuleEntry implements IXposedHookLoadPackage {
     }
 
     private static boolean isPlaying(MediaController c) {
-        PlaybackState st = c.getPlaybackState();
+        if (c == null) return false;
+        PlaybackState st;
+        try {
+            st = c.getPlaybackState();
+        } catch (Throwable t) {
+            return false;
+        }
         if (st == null) return false;
         int state = st.getState();
         return state == PlaybackState.STATE_PLAYING
@@ -1247,35 +1367,44 @@ public class ModuleEntry implements IXposedHookLoadPackage {
 
     /** 當前正在播放、未被封鎖、帶元數據的會話包名；無則 null（暫停/停止即隱藏）。 */
     private static String computePlayingPkg(Settings s) {
-        if (!s.media) return null;
+        if (!s.media) {
+            playingController = null;
+            return null;
+        }
+        // 第一輪只認正在播放的會話；展開大卡片時第二輪才接受暫停會話
+        // （控制鍵要能繼續播放）。避免暫停會話排在前面時搶走控制權。
+        String pkg = pickSession(s, true);
+        if (pkg == null && expanded) pkg = pickSession(s, false);
+        if (pkg == null) playingController = null;
+        return pkg;
+    }
+
+    private static String pickSession(Settings s, boolean requirePlaying) {
         for (MediaController c : mediaCallbacks.keySet()) {
             try {
                 String pkg = c.getPackageName();
                 if (pkg == null || s.blockedApps.contains(pkg)) continue;
+                if (requirePlaying && !isPlaying(c)) continue;
                 MediaMetadata md = c.getMetadata();
                 if (md == null) continue;
-                // 展開大卡片時暫停也要保留會話（控制鍵要能繼續播放），
-                // 未展開維持原規則：暫停即隱藏。
-                if (isPlaying(c) || expanded) {
-                    playingController = c;
-                    playingTitle = md.getString(MediaMetadata.METADATA_KEY_TITLE);
-                    if (playingTitle == null) {
-                        playingTitle = md.getString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE);
-                    }
-                    playingArtist = md.getString(MediaMetadata.METADATA_KEY_ARTIST);
-                    if (playingArtist == null) {
-                        playingArtist = md.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST);
-                    }
-                    Bitmap art = md.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART);
-                    if (art == null) art = md.getBitmap(MediaMetadata.METADATA_KEY_ART);
-                    if (art == null) art = md.getBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON);
-                    if (art != playingArt) {
-                        playingArt = art;
-                        playingAccent = accentFromArt(art);
-                        if (hostView != null) hostView.invalidate();
-                    }
-                    return pkg;
+                playingController = c;
+                playingTitle = md.getString(MediaMetadata.METADATA_KEY_TITLE);
+                if (playingTitle == null) {
+                    playingTitle = md.getString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE);
                 }
+                playingArtist = md.getString(MediaMetadata.METADATA_KEY_ARTIST);
+                if (playingArtist == null) {
+                    playingArtist = md.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST);
+                }
+                Bitmap art = md.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART);
+                if (art == null) art = md.getBitmap(MediaMetadata.METADATA_KEY_ART);
+                if (art == null) art = md.getBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON);
+                if (art != playingArt) {
+                    playingArt = art;
+                    playingAccent = accentFromArt(art);
+                    if (hostView != null) hostView.invalidate();
+                }
+                return pkg;
             } catch (Throwable ignored) {
             }
         }
@@ -1302,6 +1431,15 @@ public class ModuleEntry implements IXposedHookLoadPackage {
                     && playingPkg != null
                     && !(s.hideMediaWhenAppOpen && playingPkg.equals(foregroundPkg)
                             && !playingLeftForeground);
+            // 應顯示但窗口已被移除（加入失敗/被系統清掉）：重新加入，
+            // 不等下一次顯隱翻轉，否則膠囊會一直消失到暫停再播放。
+            if (visible && lastVisible != null && lastVisible
+                    && hostView.getParent() == null
+                    && System.currentTimeMillis() - lastReaddAtMs > 5000L) {
+                lastReaddAtMs = System.currentTimeMillis();
+                Log.w(TAG, "capsule visible but window detached, re-adding");
+                bringHostToFront();
+            }
             if (lastVisible == null || lastVisible != visible) {
                 lastVisible = visible;
                 if (!visible && expanded) {
@@ -1322,6 +1460,7 @@ public class ModuleEntry implements IXposedHookLoadPackage {
                             .setInterpolator(new DecelerateInterpolator(1.6f))
                             .start();
                 } else if (hostView.getVisibility() == View.VISIBLE) {
+                    hideStartedAtMs = System.currentTimeMillis();
                     hostView.animate().alpha(0f).scaleX(0.92f).scaleY(0.92f)
                             .setDuration(220L)
                             .setInterpolator(new DecelerateInterpolator(1.6f))
@@ -1455,6 +1594,11 @@ public class ModuleEntry implements IXposedHookLoadPackage {
 
     /** 從參數橋 JSON 讀宿主需要的幾個字段；缺失用 IslandSettings 預設值。 */
     private static Settings readSettings() {
+        Settings cached = cachedSettings;
+        if (cached != null
+                && System.currentTimeMillis() - cachedSettingsAtMs < 1000L) {
+            return cached;
+        }
         Settings s = new Settings();
         try {
             if (bridgePrefs == null) return s;
@@ -1479,6 +1623,8 @@ public class ModuleEntry implements IXposedHookLoadPackage {
         } catch (Throwable t) {
             Log.w(TAG, "host settings parse failed, using defaults", t);
         }
+        cachedSettings = s;
+        cachedSettingsAtMs = System.currentTimeMillis();
         return s;
     }
 
@@ -1657,6 +1803,10 @@ public class ModuleEntry implements IXposedHookLoadPackage {
                     case MotionEvent.ACTION_OUTSIDE:
                         if (expanded) setExpanded(false, "outside-touch");
                         return true;
+                    case MotionEvent.ACTION_CANCEL:
+                    case MotionEvent.ACTION_POINTER_DOWN:
+                        downAt = 0L;
+                        return true;
                     case MotionEvent.ACTION_DOWN:
                         Log.i(TAG, "capsule touch down x=" + e.getX()
                                 + " y=" + e.getY() + " expanded=" + expanded);
@@ -1667,7 +1817,7 @@ public class ModuleEntry implements IXposedHookLoadPackage {
                     case MotionEvent.ACTION_UP:
                         float dx = Math.abs(e.getX() - downX);
                         float dy = Math.abs(e.getY() - downY);
-                        if (dx < dp(24f) && dy < dp(24f)
+                        if (downAt > 0L && dx < dp(24f) && dy < dp(24f)
                                 && System.currentTimeMillis() - downAt < 600L) {
                             handleTap(e.getX(), e.getY());
                         }
