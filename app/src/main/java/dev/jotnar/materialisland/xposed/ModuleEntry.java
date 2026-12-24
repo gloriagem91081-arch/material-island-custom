@@ -445,9 +445,16 @@ public class ModuleEntry implements IXposedHookLoadPackage {
         // 再加 trusted overlay 私有旗標，令系統不把它壓到其他覆蓋層下面。
         // 可觸摸（去掉 FLAG_NOT_TOUCHABLE）才能點開大卡片；
         // WATCH_OUTSIDE_TOUCH 令展開後點卡片外收起，窗口外觸摸仍穿透給下層。
+        // 真因（2026-12-25 dumpsys 實證）：TYPE_APPLICATION_OVERLAY
+        // baseLayer=121000，低於 StatusBar 171000 / NotificationShade
+        // 191000 / GestureStub 281000。膠囊在狀態欄窗口下面，看得見
+        // （狀態欄透明）但點不到，觸摸只收到 ACTION_OUTSIDE。
+        // 改 TYPE_SECURE_SYSTEM_OVERLAY(2015，最高層，SystemUI 持
+        // INTERNAL_SYSTEM_WINDOW)，失敗逐級降 SYSTEM_OVERLAY(2006)、
+        // APPLICATION_OVERLAY(2038)，見 addHostViewWithFallback。
         hostParams = new WindowManager.LayoutParams(
                 dp(s.widthDp(g)), dp(s.heightDp(g)),
-                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                2015 /* TYPE_SECURE_SYSTEM_OVERLAY */,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                         | WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
                         | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
@@ -464,7 +471,7 @@ public class ModuleEntry implements IXposedHookLoadPackage {
         hostView.setClickable(true);
         // 第 3 步起由播放狀態決定顯隱，初始隱藏，等第一次評估。
         hostView.setVisibility(View.GONE);
-        hostWm.addView(hostView, hostParams);
+        addHostViewWithFallback();
         startMediaMonitor(context);
         Log.i(TAG, "host window added in SystemUI: w=" + s.widthDp(g) + "dp h=" + s.heightDp(g)
                 + "dp x=" + hostParams.x + "px y=" + hostParams.y + "px holeD=" + g.holeDiameterDp
@@ -488,17 +495,40 @@ public class ModuleEntry implements IXposedHookLoadPackage {
      * 同層級窗口按加入順序疊放，後加入的在上面。膠囊每次由隱藏變顯示時
      * 重新加入一次，保證它在所有同層覆蓋窗口的最外層，不被後來者蓋住。
      */
+    /** 逐級嘗試窗口類型：secure system overlay > system overlay > app overlay。 */
+    private static void addHostViewWithFallback() {
+        int[] types = {2015, 2006,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY};
+        for (int type : types) {
+            try {
+                hostParams.type = type;
+                hostWm.addView(hostView, hostParams);
+                Log.i(TAG, "host window added type=" + type);
+                return;
+            } catch (Throwable t) {
+                Log.w(TAG, "host window add type=" + type + " failed", t);
+                try {
+                    if (hostView.getParent() != null) {
+                        hostWm.removeViewImmediate(hostView);
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
     private static void bringHostToFront() {
         try {
             if (hostView == null || hostWm == null || hostParams == null) return;
             if (hostView.getParent() != null) hostWm.removeViewImmediate(hostView);
-            hostWm.addView(hostView, hostParams);
-            Log.i(TAG, "host window brought to front (topmost overlay)");
+            addHostViewWithFallback();
+            Log.i(TAG, "host window brought to front (topmost overlay) type="
+                    + hostParams.type);
         } catch (Throwable t) {
             Log.w(TAG, "bring host to front failed", t);
             try {
                 if (hostView != null && hostView.getParent() == null) {
-                    hostWm.addView(hostView, hostParams);
+                    addHostViewWithFallback();
                 }
             } catch (Throwable ignored) {
             }
@@ -1228,6 +1258,8 @@ public class ModuleEntry implements IXposedHookLoadPackage {
                         if (expanded) setExpanded(false, "outside-touch");
                         return true;
                     case MotionEvent.ACTION_DOWN:
+                        Log.i(TAG, "capsule touch down x=" + e.getX()
+                                + " y=" + e.getY() + " expanded=" + expanded);
                         downX = e.getX();
                         downY = e.getY();
                         downAt = System.currentTimeMillis();
