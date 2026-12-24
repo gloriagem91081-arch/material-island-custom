@@ -99,6 +99,10 @@ public class ModuleEntry implements IXposedHookLoadPackage {
     // 膠囊淡出開始時刻：淡出期間避讓圖標先不滑回，避免壓在半透明膠囊下。
     private static long hideStartedAtMs;
     private static long lastReaddAtMs;
+    private static String lastSettingsSig;
+    private static List<View> cachedStatusRoots;
+    private static long cachedStatusRootsAtMs;
+    private static Map<View, Rect> scanBoundsCache;
 
     // 第 3 步狀態：媒體會話、前台包名、顯隱評估。
     // 懶初始化：LSPosed 在 zygote fork 階段載入入口類時主 Looper 尚不存在，
@@ -124,6 +128,9 @@ public class ModuleEntry implements IXposedHookLoadPackage {
     private static String playingTitle;
     private static String playingArtist;
     private static boolean expanded;
+    private static final Runnable autoCollapseRunnable = () -> {
+        if (expanded) setExpanded(false, "auto-collapse");
+    };
     private static Bitmap playingArt;
     private static int playingAccent = Color.WHITE;
     private static String foregroundPkg;
@@ -186,6 +193,18 @@ public class ModuleEntry implements IXposedHookLoadPackage {
                 Log.w(TAG, "media sessions poll failed", t);
             }
             foregroundPkg = detectForegroundPkg();
+            // 參數橋 listener 在 LSPosed 遠程 prefs 下可能不觸發，
+            // 輪詢比對設置簽名，變更就重新套用位置/尺寸。
+            Settings cur = readSettings();
+            String sig = cur.offsetXDp + "/" + cur.offsetYDp + "/"
+                    + cur.pillPaddingDp + "/" + cur.wingDp + "/"
+                    + cur.expandedMarginDp + "/" + cur.expandedCornerDp;
+            if (lastSettingsSig == null) {
+                lastSettingsSig = sig;
+            } else if (!sig.equals(lastSettingsSig)) {
+                lastSettingsSig = sig;
+                applyHostSettings();
+            }
             evaluateVisibility("poll");
             Handler h = mainHandler();
             if (h != null) h.postDelayed(this, 1000L);
@@ -239,7 +258,11 @@ public class ModuleEntry implements IXposedHookLoadPackage {
                 hostView.invalidate();
             }
             Handler h = mainHandler();
-            if (h != null) h.postDelayed(this, 50L);
+            if (h != null) {
+                boolean vis = hostView != null
+                        && hostView.getVisibility() == View.VISIBLE;
+                h.postDelayed(this, vis ? 50L : 500L);
+            }
         }
     };
 
@@ -648,6 +671,9 @@ public class ModuleEntry implements IXposedHookLoadPackage {
                         loc[1] + hostView.getHeight());
             }
             Set<View> desired = new LinkedHashSet<>();
+            scanBoundsCache = new IdentityHashMap<>();
+            StringBuilder names = new StringBuilder();
+            try {
             for (View root : findStatusBarRoots()) {
                 collectAvoidanceUnits(root, root, capsule, desired, false, 0);
             }
@@ -672,7 +698,9 @@ public class ModuleEntry implements IXposedHookLoadPackage {
                     cur.offset(Math.round(st.origTx - unit.getTranslationX()), 0);
                     st.origBounds = cur;
                 }
-                if (st.targetHidden && st.origBounds != null
+                // 恢復動畫中途又被壓也要重新避讓，否則圖標滑回膠囊下
+                // 直到恢復完成、狀態清除才會再藏，期間重疊閃現。
+                if (st.origBounds != null
                         && Rect.intersects(st.origBounds, capsule)) {
                     desired.add(unit);
                 }
@@ -692,7 +720,6 @@ public class ModuleEntry implements IXposedHookLoadPackage {
             List<View> desiredSorted = new ArrayList<>(desired);
             desiredSorted.sort((a, b) -> Integer.compare(
                     b.getWidth() * b.getHeight(), a.getWidth() * a.getHeight()));
-            StringBuilder names = new StringBuilder();
             for (View unit : desiredSorted) {
                 AvoidState st = avoidanceHidden.get(unit);
                 if (st == null && relatedToExistingAvoidance(unit)) {
@@ -715,6 +742,9 @@ public class ModuleEntry implements IXposedHookLoadPackage {
                 }
                 if (names.length() > 0) names.append(',');
                 names.append(viewName(unit));
+            }
+            } finally {
+                scanBoundsCache = null;
             }
             String logLine = "icon avoidance hidden=[" + names + "] capsule="
                     + capsule.left + "," + capsule.top + "-"
@@ -833,6 +863,15 @@ public class ModuleEntry implements IXposedHookLoadPackage {
 
     /** 狀態欄窗口根 view：WindowManagerGlobal 按窗口名找，兜底矮窗口。 */
     private static List<View> findStatusBarRoots() {
+        long nowMs = System.currentTimeMillis();
+        if (cachedStatusRoots != null && !cachedStatusRoots.isEmpty()
+                && nowMs - cachedStatusRootsAtMs < 5000L) {
+            boolean allAttached = true;
+            for (View r : cachedStatusRoots) {
+                if (!r.isAttachedToWindow()) { allAttached = false; break; }
+            }
+            if (allAttached) return cachedStatusRoots;
+        }
         List<View> out = new ArrayList<>();
         try {
             Class<?> wmgClass = Class.forName("android.view.WindowManagerGlobal");
@@ -886,6 +925,8 @@ public class ModuleEntry implements IXposedHookLoadPackage {
         } catch (Throwable t) {
             Log.w(TAG, "icon avoidance find roots failed", t);
         }
+        cachedStatusRoots = out;
+        cachedStatusRootsAtMs = System.currentTimeMillis();
         return out;
     }
 
@@ -984,10 +1025,17 @@ public class ModuleEntry implements IXposedHookLoadPackage {
     }
 
     private static Rect screenBounds(View view) {
+        Map<View, Rect> cache = scanBoundsCache;
+        if (cache != null) {
+            Rect hit = cache.get(view);
+            if (hit != null) return new Rect(hit);
+        }
         int[] loc = new int[2];
         view.getLocationOnScreen(loc);
-        return new Rect(loc[0], loc[1],
+        Rect r = new Rect(loc[0], loc[1],
                 loc[0] + view.getWidth(), loc[1] + view.getHeight());
+        if (cache != null) cache.put(view, new Rect(r));
+        return r;
     }
 
     private static String viewName(View view) {
@@ -1008,8 +1056,26 @@ public class ModuleEntry implements IXposedHookLoadPackage {
         if (expanded == value) return;
         expanded = value;
         Log.i(TAG, "capsule expanded=" + expanded + " reason=" + reason);
+        Handler h = mainHandler();
+        if (h != null) {
+            h.removeCallbacks(autoCollapseRunnable);
+            if (expanded) {
+                int secs = readSettings().autoCollapseSeconds;
+                if (secs > 0) h.postDelayed(autoCollapseRunnable, secs * 1000L);
+            }
+        }
         applyHostSettings();
         if (hostView != null) hostView.invalidate();
+    }
+
+    /** 控制鍵操作後重置自動收起計時。 */
+    private static void resetAutoCollapse() {
+        if (!expanded) return;
+        Handler h = mainHandler();
+        if (h == null) return;
+        h.removeCallbacks(autoCollapseRunnable);
+        int secs = readSettings().autoCollapseSeconds;
+        if (secs > 0) h.postDelayed(autoCollapseRunnable, secs * 1000L);
     }
 
     private static void applyHostSettings() {
@@ -1020,7 +1086,10 @@ public class ModuleEntry implements IXposedHookLoadPackage {
             if (expanded) {
                 float screenWDp = hostContext.getResources().getDisplayMetrics().widthPixels
                         / hostContext.getResources().getDisplayMetrics().density;
-                float wDp = Math.min(screenWDp - 24f, 360f);
+                // 原版：cardW = 屏寬 - 2*expandedMarginDp（用戶設置 10dp），
+                // 不是寫死的 min(屏寬-24, 360)。
+                float wDp = Math.max(200f,
+                        screenWDp - 2f * Math.max(0f, s.expandedMarginDp));
                 float hDp = 184f;
                 hostParams.width = dp(wDp);
                 hostParams.height = dp(hDp);
@@ -1380,7 +1449,17 @@ public class ModuleEntry implements IXposedHookLoadPackage {
     }
 
     private static String pickSession(Settings s, boolean requirePlaying) {
+        // IdentityHashMap 迭代順序不確定：多會話同時播放時每輪可能挑到
+        // 不同會話，歌名/專輯/前台判定來回跳。優先保留當前會話。
+        List<MediaController> ordered = new ArrayList<>();
+        if (playingController != null
+                && mediaCallbacks.containsKey(playingController)) {
+            ordered.add(playingController);
+        }
         for (MediaController c : mediaCallbacks.keySet()) {
+            if (c != playingController) ordered.add(c);
+        }
+        for (MediaController c : ordered) {
             try {
                 String pkg = c.getPackageName();
                 if (pkg == null || s.blockedApps.contains(pkg)) continue;
@@ -1427,8 +1506,21 @@ public class ModuleEntry implements IXposedHookLoadPackage {
                     && System.currentTimeMillis() - recentsGestureAtMs < 10000L) {
                 playingLeftForeground = true;
             }
+            boolean landscape = hostContext != null
+                    && hostContext.getResources().getConfiguration().orientation
+                            == android.content.res.Configuration.ORIENTATION_LANDSCAPE;
+            boolean locked = false;
+            try {
+                android.app.KeyguardManager km = hostContext == null ? null
+                        : (android.app.KeyguardManager) hostContext
+                                .getSystemService(Context.KEYGUARD_SERVICE);
+                locked = km != null && km.isKeyguardLocked();
+            } catch (Throwable ignored) {
+            }
             boolean visible = !s.paused
                     && playingPkg != null
+                    && !(s.hideInLandscape && landscape)
+                    && !(s.hideOnLockscreen && locked)
                     && !(s.hideMediaWhenAppOpen && playingPkg.equals(foregroundPkg)
                             && !playingLeftForeground);
             // 應顯示但窗口已被移除（加入失敗/被系統清掉）：重新加入，
@@ -1439,6 +1531,13 @@ public class ModuleEntry implements IXposedHookLoadPackage {
                 lastReaddAtMs = System.currentTimeMillis();
                 Log.w(TAG, "capsule visible but window detached, re-adding");
                 bringHostToFront();
+                // 重加時淡入動畫可能已在 detached 狀態丟失，alpha 卡 0
+                // 會令膠囊永久隱形；重加後強制落到可見值。
+                if (hostView.getParent() != null) {
+                    hostView.setAlpha(1f);
+                    hostView.setScaleX(1f);
+                    hostView.setScaleY(1f);
+                }
             }
             if (lastVisible == null || lastVisible != visible) {
                 lastVisible = visible;
@@ -1455,6 +1554,13 @@ public class ModuleEntry implements IXposedHookLoadPackage {
                     hostView.setVisibility(View.VISIBLE);
                     // 每次重新顯示都置最外層，避免被期間加入的覆蓋窗口蓋住。
                     bringHostToFront();
+                    if (hostView.getParent() == null) {
+                        // 窗口沒加上：detached view 的動畫不會跑，
+                        // alpha 會卡在 0；先落可見值，重加路徑再顯示。
+                        hostView.setAlpha(1f);
+                        hostView.setScaleX(1f);
+                        hostView.setScaleY(1f);
+                    }
                     hostView.animate().alpha(1f).scaleX(1f).scaleY(1f)
                             .setDuration(260L)
                             .setInterpolator(new DecelerateInterpolator(1.6f))
@@ -1614,6 +1720,12 @@ public class ModuleEntry implements IXposedHookLoadPackage {
             s.hideMediaWhenAppOpen =
                     boolField(json, "hideMediaWhenAppOpen", s.hideMediaWhenAppOpen);
             s.blockedApps = stringSetField(json, "blockedApps");
+            s.expandedMarginDp = floatField(json, "expandedMarginDp", s.expandedMarginDp);
+            s.expandedCornerDp = floatField(json, "expandedCornerDp", s.expandedCornerDp);
+            s.autoCollapseSeconds = (int) floatField(json, "autoCollapseSeconds",
+                    s.autoCollapseSeconds);
+            s.hideInLandscape = boolField(json, "hideInLandscape", s.hideInLandscape);
+            s.hideOnLockscreen = boolField(json, "hideOnLockscreen", s.hideOnLockscreen);
             s.outline = boolField(json, "outline", s.outline);
             s.calibration = boolField(json, "calibration", s.calibration);
             s.albumTint = boolField(json, "albumTint", s.albumTint);
@@ -1751,6 +1863,11 @@ public class ModuleEntry implements IXposedHookLoadPackage {
         boolean calibration = false;
         boolean albumTint = true;
         boolean morphingArt = true;
+        float expandedMarginDp = 10f;
+        float expandedCornerDp = 38f;
+        int autoCollapseSeconds = 8;
+        boolean hideInLandscape = true;
+        boolean hideOnLockscreen = false;
         boolean backgroundBlack = true;
         long customBackground = 0xFF000000L;
         Set<String> blockedApps = new HashSet<>();
@@ -1863,6 +1980,7 @@ public class ModuleEntry implements IXposedHookLoadPackage {
                     c.getTransportControls().play();
                 }
                 Log.i(TAG, "capsule media control=" + which + " pkg=" + playingPkg);
+                resetAutoCollapse();
                 Handler h = mainHandler();
                 if (h != null) h.postDelayed(() -> {
                     evaluateVisibility("media-control");
@@ -1950,7 +2068,8 @@ public class ModuleEntry implements IXposedHookLoadPackage {
             float w = getWidth();
             float h = getHeight();
             fill.setColor(s.backgroundBlack ? Color.BLACK : (int) s.customBackground);
-            canvas.drawRoundRect(new RectF(0f, 0f, w, h), dp(28f), dp(28f), fill);
+            canvas.drawRoundRect(new RectF(0f, 0f, w, h),
+                    dp(s.expandedCornerDp), dp(s.expandedCornerDp), fill);
             // 左專輯圖（圓角方圖）
             float artSize = dp(72f);
             float artX = dp(18f);
@@ -2055,6 +2174,8 @@ public class ModuleEntry implements IXposedHookLoadPackage {
         }
 
         private String ellipsize(Paint p, String str, float maxW) {
+            // onDraw 20fps 呼叫：先截長防 O(n^2) measure 卡 SystemUI。
+            if (str.length() > 80) str = str.substring(0, 80);
             if (p.measureText(str) <= maxW) return str;
             String ellipsis = "…";
             int end = str.length();
