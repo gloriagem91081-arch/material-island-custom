@@ -10,7 +10,13 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
+import android.graphics.Bitmap;
 import android.graphics.Canvas;
+import android.graphics.Path;
+import android.graphics.Rect;
+import android.view.DisplayCutout;
+import android.view.WindowInsets;
+import android.view.WindowMetrics;
 import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.PixelFormat;
@@ -99,6 +105,8 @@ public class ModuleEntry implements IXposedHookLoadPackage {
     private static final Map<MediaController, MediaController.Callback> mediaCallbacks =
             new IdentityHashMap<>();
     private static String playingPkg;
+    private static Bitmap playingArt;
+    private static int playingAccent = Color.WHITE;
     private static String foregroundPkg;
     // 即時前台事件監聽器（Proxy 實作隱藏 AIDL 接口），靜態持有防 GC。
     // Proxy 的 asBinder() 必須返回真 Binder：系統側註冊時 writeStrongInterface
@@ -212,7 +220,7 @@ public class ModuleEntry implements IXposedHookLoadPackage {
                 hostView.invalidate();
             }
             Handler h = mainHandler();
-            if (h != null) h.postDelayed(this, 150L);
+            if (h != null) h.postDelayed(this, 50L);
         }
     };
 
@@ -425,9 +433,10 @@ public class ModuleEntry implements IXposedHookLoadPackage {
             return;
         }
         Settings s = readSettings();
+        Geometry g = computeGeometry(context);
         hostView = new HostView(context);
         hostParams = new WindowManager.LayoutParams(
-                dp(s.widthDp()), dp(s.heightDp()),
+                dp(s.widthDp(g)), dp(s.heightDp(g)),
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                         | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
@@ -435,9 +444,9 @@ public class ModuleEntry implements IXposedHookLoadPackage {
                         | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
                         | WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
                 PixelFormat.TRANSLUCENT);
-        hostParams.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
-        hostParams.x = dp(s.offsetXDp);
-        hostParams.y = dp(4f + s.offsetYDp);
+        hostParams.gravity = Gravity.TOP | Gravity.LEFT;
+        hostParams.x = dp(g.holeCenterXDp + s.offsetXDp - s.widthDp(g) / 2f);
+        hostParams.y = dp(g.holeCenterYDp - s.heightDp(g) / 2f + s.offsetYDp);
         hostParams.layoutInDisplayCutoutMode =
                 WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
         hostParams.setTitle("MaterialIslandHost");
@@ -445,23 +454,26 @@ public class ModuleEntry implements IXposedHookLoadPackage {
         hostView.setVisibility(View.GONE);
         hostWm.addView(hostView, hostParams);
         startMediaMonitor(context);
-        Log.i(TAG, "host window added in SystemUI: w=" + s.widthDp() + "dp h=" + s.heightDp()
-                + "dp x=" + s.offsetXDp + "dp y=" + (4f + s.offsetYDp) + "dp paused=" + s.paused);
+        Log.i(TAG, "host window added in SystemUI: w=" + s.widthDp(g) + "dp h=" + s.heightDp(g)
+                + "dp x=" + hostParams.x + "px y=" + hostParams.y + "px holeD=" + g.holeDiameterDp
+                + "dp holeCx=" + g.holeCenterXDp + "dp holeCy=" + g.holeCenterYDp
+                + "dp paused=" + s.paused);
     }
 
     private static void applyHostSettings() {
         try {
             if (hostView == null || hostWm == null || hostParams == null) return;
             Settings s = readSettings();
-            hostParams.width = dp(s.widthDp());
-            hostParams.height = dp(s.heightDp());
-            hostParams.x = dp(s.offsetXDp);
-            hostParams.y = dp(4f + s.offsetYDp);
+            Geometry g = computeGeometry(hostContext);
+            hostParams.width = dp(s.widthDp(g));
+            hostParams.height = dp(s.heightDp(g));
+            hostParams.x = dp(g.holeCenterXDp + s.offsetXDp - s.widthDp(g) / 2f);
+            hostParams.y = dp(g.holeCenterYDp - s.heightDp(g) / 2f + s.offsetYDp);
             hostWm.updateViewLayout(hostView, hostParams);
             evaluateVisibility("settings-changed");
             hostView.invalidate();
-            Log.i(TAG, "host window updated: w=" + s.widthDp() + "dp h=" + s.heightDp()
-                    + "dp x=" + s.offsetXDp + "dp y=" + (4f + s.offsetYDp) + "dp paused=" + s.paused);
+            Log.i(TAG, "host window updated: w=" + s.widthDp(g) + "dp h=" + s.heightDp(g)
+                    + "dp x=" + hostParams.x + "px y=" + hostParams.y + "px paused=" + s.paused);
         } catch (Throwable t) {
             Log.w(TAG, "host window update failed", t);
         }
@@ -772,8 +784,19 @@ public class ModuleEntry implements IXposedHookLoadPackage {
             try {
                 String pkg = c.getPackageName();
                 if (pkg == null || s.blockedApps.contains(pkg)) continue;
-                if (c.getMetadata() == null) continue;
-                if (isPlaying(c)) return pkg;
+                MediaMetadata md = c.getMetadata();
+                if (md == null) continue;
+                if (isPlaying(c)) {
+                    Bitmap art = md.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART);
+                    if (art == null) art = md.getBitmap(MediaMetadata.METADATA_KEY_ART);
+                    if (art == null) art = md.getBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON);
+                    if (art != playingArt) {
+                        playingArt = art;
+                        playingAccent = accentFromArt(art);
+                        if (hostView != null) hostView.invalidate();
+                    }
+                    return pkg;
+                }
             } catch (Throwable ignored) {
             }
         }
@@ -934,6 +957,12 @@ public class ModuleEntry implements IXposedHookLoadPackage {
             s.hideMediaWhenAppOpen =
                     boolField(json, "hideMediaWhenAppOpen", s.hideMediaWhenAppOpen);
             s.blockedApps = stringSetField(json, "blockedApps");
+            s.outline = boolField(json, "outline", s.outline);
+            s.calibration = boolField(json, "calibration", s.calibration);
+            s.albumTint = boolField(json, "albumTint", s.albumTint);
+            s.morphingArt = boolField(json, "morphingArt", s.morphingArt);
+            s.backgroundBlack = !"CUSTOM".equals(stringField(json, "background", "BLACK"));
+            s.customBackground = longField(json, "customBackground", s.customBackground);
         } catch (Throwable t) {
             Log.w(TAG, "host settings parse failed, using defaults", t);
         }
@@ -971,6 +1000,86 @@ public class ModuleEntry implements IXposedHookLoadPackage {
         return out;
     }
 
+    private static String stringField(String json, String key, String fallback) {
+        Matcher m = Pattern.compile("\"" + Pattern.quote(key) + "\"\\s*:\\s*\"([^\"]*)\"").matcher(json);
+        return m.find() ? m.group(1) : fallback;
+    }
+
+    private static long longField(String json, String key, long fallback) {
+        Matcher m = Pattern.compile("\"" + Pattern.quote(key) + "\"\\s*:\\s*(-?\\d+)").matcher(json);
+        if (m.find()) {
+            try { return Long.parseLong(m.group(1)); } catch (NumberFormatException ignored) { }
+        }
+        return fallback;
+    }
+
+    /** 與舊路徑 Geometry.kt 相同：cutout path bounds，d=min(w,h)，中心為 hole 中心。 */
+    private static final class Geometry {
+        float holeCenterXDp, holeCenterYDp, holeDiameterDp;
+    }
+
+    private static Geometry computeGeometry(Context ctx) {
+        Geometry g = new Geometry();
+        float density = ctx.getResources().getDisplayMetrics().density;
+        int widthPx = ctx.getResources().getDisplayMetrics().widthPixels;
+        g.holeCenterXDp = widthPx / density / 2f;
+        g.holeCenterYDp = 14f;
+        g.holeDiameterDp = 28f;
+        try {
+            WindowManager wm = (WindowManager) ctx.getSystemService(Context.WINDOW_SERVICE);
+            WindowMetrics metrics = wm.getMaximumWindowMetrics();
+            Rect bounds = metrics.getBounds();
+            g.holeCenterXDp = bounds.width() / density / 2f;
+            WindowInsets insets = metrics.getWindowInsets();
+            DisplayCutout cutout = insets != null ? insets.getDisplayCutout() : null;
+            if (cutout != null) {
+                RectF r = new RectF();
+                Path path = cutout.getCutoutPath();
+                if (path != null && !path.isEmpty()) {
+                    path.computeBounds(r, true);
+                } else {
+                    Rect top = cutout.getBoundingRectTop();
+                    if (top != null && !top.isEmpty()) r.set(top);
+                }
+                if (!r.isEmpty() && r.top < bounds.height() / 4f) {
+                    g.holeCenterXDp = r.centerX() / density;
+                    g.holeCenterYDp = r.centerY() / density;
+                    g.holeDiameterDp = Math.min(r.width(), r.height()) / density;
+                }
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "geometry compute failed, using fallback", t);
+        }
+        return g;
+    }
+
+    /** 近似舊 Palette vibrant + tone(lightness=0.72)：取飽和像素均值再調亮度。 */
+    private static int accentFromArt(Bitmap art) {
+        if (art == null) return Color.WHITE;
+        try {
+            Bitmap small = Bitmap.createScaledBitmap(art, 24, 24, true);
+            long rSum = 0, gSum = 0, bSum = 0, n = 0;
+            float[] hsv = new float[3];
+            for (int y = 0; y < 24; y++) for (int x = 0; x < 24; x++) {
+                int c = small.getPixel(x, y);
+                Color.colorToHSV(c, hsv);
+                if (hsv[1] > 0.35f && hsv[2] > 0.25f) {
+                    rSum += Color.red(c); gSum += Color.green(c); bSum += Color.blue(c); n++;
+                }
+            }
+            if (n == 0) return Color.WHITE;
+            int avg = Color.rgb((int) (rSum / n), (int) (gSum / n), (int) (bSum / n));
+            float[] hsl = new float[3];
+            // RGB->HSL 近似：用 HSV 調 value 至亮色
+            Color.colorToHSV(avg, hsv);
+            hsv[1] = Math.min(hsv[1], 0.9f);
+            hsv[2] = 0.92f;
+            return Color.HSVToColor(hsv);
+        } catch (Throwable ignored) {
+            return Color.WHITE;
+        }
+    }
+
     private static final class Settings {
         float offsetXDp = 0f;
         float offsetYDp = 0f;
@@ -979,64 +1088,117 @@ public class ModuleEntry implements IXposedHookLoadPackage {
         boolean paused = false;
         boolean media = true;
         boolean hideMediaWhenAppOpen = true;
+        boolean outline = false;
+        boolean calibration = false;
+        boolean albumTint = true;
+        boolean morphingArt = true;
+        boolean backgroundBlack = true;
+        long customBackground = 0xFF000000L;
         Set<String> blockedApps = new HashSet<>();
 
-        /** 兩翼 + 中央攝像頭區（約 36dp），與舊膠囊緊湊形態同量級。 */
-        float widthDp() {
-            return wingDp * 2f + 36f;
+        /** 舊 Compact：width = wing*2 + cameraW，cameraW = holeDiameter + 12。 */
+        float widthDp(Geometry g) {
+            return wingDp * 2f + g.holeDiameterDp + 12f;
         }
 
-        float heightDp() {
-            return 28f + pillPaddingDp * 2f;
+        /** 舊 pillH = holeDiameter + 2*pillPadding。 */
+        float heightDp(Geometry g) {
+            return g.holeDiameterDp + pillPaddingDp * 2f;
         }
     }
 
-    /** 靜態膠囊繪製：第 2 步最小可見版本，黑膠囊 + 中央五根細線（播放波形）。 */
+    /**
+     * 膠囊繪製，按舊路徑 Compact 還原：
+     * 黑底（background=BLACK）、outline=false 無描邊、圓角 pillH/2；
+     * 左翼 edgePad=6dp 處專輯圖（icon=pillH-12，morphingArt 播放時旋轉），
+     * 中央 cameraW 留攝像頭孔不畫，右翼 Visualizer 五根 1.5dp 細線、
+     * 間距 3dp、高 16dp、右邊距 edgePad+6=12dp、顏色 album accent。
+     */
     static final class HostView extends View {
         private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Paint line = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint bar = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint artPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
         private int wavePhase = 0;
 
         void advanceWave() {
-            wavePhase = (wavePhase + 1) % 12;
+            wavePhase++;
         }
 
         HostView(Context context) {
             super(context);
             fill.setColor(Color.BLACK);
             stroke.setStyle(Paint.Style.STROKE);
-            stroke.setColor(Color.argb(90, 255, 255, 255));
-            stroke.setStrokeWidth(dp(0.7f));
-            line.setColor(Color.WHITE);
-            line.setStrokeCap(Paint.Cap.ROUND);
-            line.setStrokeWidth(dp(2f));
+            stroke.setStrokeWidth(dp(1f));
+            bar.setStyle(Paint.Style.FILL);
         }
 
         @Override
         protected void onDraw(Canvas canvas) {
             super.onDraw(canvas);
+            Settings s = readSettings();
             float w = getWidth();
             float h = getHeight();
-            RectF rect = new RectF(1f, 1f, w - 1f, h - 1f);
             float radius = h / 2f;
+            fill.setColor(s.backgroundBlack ? Color.BLACK : (int) s.customBackground);
+            RectF rect = new RectF(0f, 0f, w, h);
             canvas.drawRoundRect(rect, radius, radius, fill);
-            canvas.drawRoundRect(rect, radius, radius, stroke);
-            // 中央五根細線，高度遞增再遞減，播放時跳動。
-            float cx = w / 2f;
-            float cy = h / 2f;
-            float[] base = {0.30f, 0.55f, 0.80f, 0.55f, 0.30f};
-            float[] heights = new float[base.length];
-            for (int i = 0; i < base.length; i++) {
-                double wave = Math.sin((wavePhase + i * 2) * Math.PI / 6.0);
-                heights[i] = (float) Math.max(0.18, Math.min(0.85, base[i] + wave * 0.18));
+            if (s.outline || s.calibration) {
+                stroke.setColor(s.calibration ? 0xFFFF5449
+                        : Color.argb(89, Color.red(playingAccent),
+                                Color.green(playingAccent), Color.blue(playingAccent)));
+                float inset = dp(0.5f);
+                canvas.drawRoundRect(new RectF(inset, inset, w - inset, h - inset),
+                        radius, radius, stroke);
             }
-            float gap = dp(5f);
-            for (int i = 0; i < heights.length; i++) {
-                float x = cx + (i - 2) * gap;
-                float half = h * heights[i] / 2f;
-                canvas.drawLine(x, cy - half, x, cy + half, line);
+            float icon = h - dp(12f);
+            float cy = h / 2f;
+            // 左翼專輯圖
+            float artCx = dp(6f) + icon / 2f;
+            Bitmap art = playingArt;
+            canvas.save();
+            Path clip = new Path();
+            clip.addCircle(artCx, cy, icon / 2f, Path.Direction.CW);
+            canvas.clipPath(clip);
+            if (art != null) {
+                if (s.morphingArt) {
+                    float angle = (System.currentTimeMillis() % 14000L) / 14000f * 360f;
+                    canvas.rotate(angle, artCx, cy);
+                    // 旋轉時放大避免露角
+                    float diag = icon * 1.42f;
+                    RectF dst = new RectF(artCx - diag / 2f, cy - diag / 2f,
+                            artCx + diag / 2f, cy + diag / 2f);
+                    canvas.drawBitmap(art, null, dst, artPaint);
+                } else {
+                    RectF dst = new RectF(artCx - icon / 2f, cy - icon / 2f,
+                            artCx + icon / 2f, cy + icon / 2f);
+                    canvas.drawBitmap(art, null, dst, artPaint);
+                }
+            } else {
+                fill.setColor(Color.argb(255, 60, 60, 70));
+                canvas.drawCircle(artCx, cy, icon / 2f, fill);
+            }
+            canvas.restore();
+            // 右翼 Visualizer：五根細線，舊 durations 與 0.25..1 反向線性動畫
+            int accent = s.albumTint ? playingAccent : Color.WHITE;
+            bar.setColor(accent);
+            float barW = dp(1.5f);
+            float gap = dp(3f);
+            float vizH = dp(16f);
+            float totalW = barW * 5f + gap * 4f;
+            float startX = w - dp(12f) - totalW;
+            int[] durations = {420, 560, 380, 640, 500};
+            long now = System.currentTimeMillis();
+            for (int i = 0; i < 5; i++) {
+                float phase = (now % (durations[i] * 2L)) / (float) durations[i];
+                float tri = phase <= 1f ? phase : 2f - phase;
+                float frac = 0.25f + 0.75f * tri;
+                float bh = vizH * Math.max(0.2f, Math.min(1f, frac));
+                float x = startX + i * (barW + gap);
+                canvas.drawRoundRect(new RectF(x, cy - bh / 2f, x + barW, cy + bh / 2f),
+                        barW / 2f, barW / 2f, bar);
             }
         }
     }
+
 }
