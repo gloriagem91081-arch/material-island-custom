@@ -2,6 +2,10 @@ package dev.jotnar.materialisland.data
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.util.Log
+import android.util.Xml
+import java.io.File
+import org.xmlpull.v1.XmlPullParser
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -309,13 +313,49 @@ object SettingsStore {
 
     fun init(context: Context) {
         prefs = context.getSharedPreferences("island", Context.MODE_PRIVATE)
-        _flow.value = prefs.getString(KEY, null)?.let { decode(it) } ?: IslandSettings()
+        // LSPosed new XSharedPreferences 會把所有 prefs 重定向到框架目錄，
+        // 模塊啟用前寫在應用 shared_prefs 的參數會被孤立（讀到預設值）。
+        // 一次性遷移：舊位置有參數且未遷移過，就以舊參數為準並刪舊檔。
+        val legacyJson = readLegacySettingsJson(context)
+        if (legacyJson != null && prefs.getString("legacy_migrated", null) == null) {
+            _flow.value = decode(legacyJson)
+            prefs.edit()
+                .putString(KEY, legacyJson)
+                .putString("legacy_migrated", "1")
+                .commit()
+            runCatching { File(context.dataDir, "shared_prefs/island.xml").delete() }
+            Log.i("MaterialIslandModule", "legacy settings migrated, length=" + legacyJson.length)
+        } else {
+            _flow.value = prefs.getString(KEY, null)?.let { decode(it) } ?: IslandSettings()
+        }
         bridgePrefs = runCatching {
             @Suppress("DEPRECATION")
             context.getSharedPreferences("island_module", Context.MODE_WORLD_READABLE)
+        }.onFailure {
+            Log.w("MaterialIslandModule", "param bridge unavailable (module not loading?)", it)
         }.getOrNull()
         mirrorToBridge()
     }
+
+    /** 直接讀應用舊 shared_prefs/island.xml 裡的 settings_json（繞過 prefs 重定向）。 */
+    private fun readLegacySettingsJson(context: Context): String? = runCatching {
+        val file = File(context.dataDir, "shared_prefs/island.xml")
+        if (!file.canRead()) return null
+        file.inputStream().use { input ->
+            val parser = Xml.newPullParser()
+            parser.setInput(input, "UTF-8")
+            var event = parser.eventType
+            while (event != XmlPullParser.END_DOCUMENT) {
+                if (event == XmlPullParser.START_TAG && parser.name == "string" &&
+                    parser.getAttributeValue(null, "name") == KEY
+                ) {
+                    return parser.nextText()
+                }
+                event = parser.next()
+            }
+            null
+        }
+    }.getOrNull()
 
     fun update(block: (IslandSettings) -> IslandSettings) {
         val next = block(_flow.value)
@@ -327,9 +367,10 @@ object SettingsStore {
     private fun mirrorToBridge() {
         val bridge = bridgePrefs ?: return
         runCatching {
+            // commit 同步落盤，模塊側檔案監聽才能即時收到變更。
             bridge.edit()
                 .putString(KEY, json.encodeToString(IslandSettings.serializer(), _flow.value))
-                .apply()
+                .commit()
         }
     }
 
