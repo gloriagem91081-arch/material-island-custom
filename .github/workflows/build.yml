@@ -20,7 +20,24 @@ jobs:
           yes | "$sm" --licenses > /dev/null || true
           "$sm" "platforms;android-37.2" "build-tools;37.0.0" > /dev/null
       - uses: gradle/actions/setup-gradle@v4
+      # 固定簽名：secret 未設置時跳過（仍用 debug 簽名，無法覆蓋安裝）。
+      # 設置 FIXED_KEYSTORE_B64 / FIXED_KEYSTORE_PASSWORD 後，foss 用固定 keystore。
+      - name: Fixed signing keystore
+        env:
+          FIXED_KEYSTORE_B64: ${{ secrets.FIXED_KEYSTORE_B64 }}
+        run: |
+          if [ -n "$FIXED_KEYSTORE_B64" ]; then
+            mkdir -p signing
+            echo "$FIXED_KEYSTORE_B64" | base64 -d > signing/fixed.p12
+            echo "fixed keystore restored"
+          else
+            echo "no fixed keystore secret; debug signing"
+          fi
       - name: Build
+        env:
+          FIXED_KEYSTORE_PASSWORD: ${{ secrets.FIXED_KEYSTORE_PASSWORD }}
+          FIXED_KEY_ALIAS: ${{ secrets.FIXED_KEY_ALIAS }}
+          FIXED_KEY_PASSWORD: ${{ secrets.FIXED_KEY_PASSWORD }}
         run: ./gradlew --no-daemon assembleFossRelease
       - uses: actions/upload-artifact@v4
         with:
