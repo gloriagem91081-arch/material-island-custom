@@ -36,6 +36,7 @@ import android.util.Log;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.WindowManager;
 
 import java.lang.reflect.InvocationHandler;
@@ -44,9 +45,11 @@ import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.WeakHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -226,6 +229,30 @@ public class ModuleEntry implements IXposedHookLoadPackage {
             }
             Handler h = mainHandler();
             if (h != null) h.postDelayed(this, 50L);
+        }
+    };
+
+    // ── 膠囊避讓狀態欄圖標 ─────────────────────────────────────────────
+    // 用戶要求（2026-12-25 照片實證）：膠囊不要覆蓋其他圖標一半；
+    // 顯示不下就讓該圖標整個不顯示，而不是覆蓋一半。
+    // 做法：膠囊顯示期間定期掃描狀態欄窗口，與膠囊矩形相交的圖標
+    // 單位整組 alpha=0（保留佈局位置與間距，不觸發重排、不令後面
+    // 圖標擠進膠囊下連環被藏）；膠囊隱藏/圖標不再相交時恢復原 alpha。
+    // 用 alpha 而非 setVisibility：FullSignal 等模塊 hook 了
+    // View.setVisibility 強制 mobile_container_left 等 VISIBLE，
+    // visibility 藏不住，alpha 不受該 hook 影響。
+    /** 被避讓隱藏的圖標單位 -> 原 alpha。 */
+    private static final Map<View, Float> avoidanceHidden = new WeakHashMap<>();
+    private static String lastAvoidanceLog = "";
+    private static boolean avoidanceRootsLogged;
+
+    /** 避讓掃描：250ms 一次，圖標出現/消失/重排後自動跟上。 */
+    private static final Runnable avoidanceRunnable = new Runnable() {
+        @Override
+        public void run() {
+            updateIconAvoidance("scan");
+            Handler h = mainHandler();
+            if (h != null) h.postDelayed(this, 250L);
         }
     };
 
@@ -535,6 +562,245 @@ public class ModuleEntry implements IXposedHookLoadPackage {
         }
     }
 
+    /**
+     * 膠囊避讓：與膠囊矩形相交的狀態欄圖標整組不顯示（alpha=0，
+     * 佈局間距不變），不相交/膠囊隱藏時恢復。展開大卡片同理。
+     */
+    private static void updateIconAvoidance(String reason) {
+        try {
+            if (hostView == null || hostParams == null) return;
+            if (hostView.getVisibility() != View.VISIBLE) {
+                restoreAvoidanceHidden(reason);
+                return;
+            }
+            Rect capsule = new Rect(hostParams.x, hostParams.y,
+                    hostParams.x + hostParams.width,
+                    hostParams.y + hostParams.height);
+            if (hostView.getWidth() > 0 && hostView.getHeight() > 0) {
+                int[] loc = new int[2];
+                hostView.getLocationOnScreen(loc);
+                capsule.set(loc[0], loc[1],
+                        loc[0] + hostView.getWidth(),
+                        loc[1] + hostView.getHeight());
+            }
+            Set<View> desired = new LinkedHashSet<>();
+            for (View root : findStatusBarRoots()) {
+                collectAvoidanceUnits(root, root, capsule, desired, false, 0);
+            }
+            // 恢復不再相交的
+            for (View unit : new ArrayList<>(avoidanceHidden.keySet())) {
+                if (!desired.contains(unit)) {
+                    Float orig = avoidanceHidden.remove(unit);
+                    if (unit != null && orig != null) unit.setAlpha(orig);
+                }
+            }
+            // 整組隱藏相交的（已隱藏的重新壓 alpha=0，防系統改回）
+            StringBuilder names = new StringBuilder();
+            for (View unit : desired) {
+                if (!avoidanceHidden.containsKey(unit)) {
+                    avoidanceHidden.put(unit, unit.getAlpha());
+                }
+                if (unit.getAlpha() != 0f) unit.setAlpha(0f);
+                if (names.length() > 0) names.append(',');
+                names.append(viewName(unit));
+            }
+            String logLine = "icon avoidance hidden=[" + names + "] capsule="
+                    + capsule.left + "," + capsule.top + "-"
+                    + capsule.right + "," + capsule.bottom
+                    + " expanded=" + expanded + " reason=" + reason;
+            if (!logLine.equals(lastAvoidanceLog)) {
+                lastAvoidanceLog = logLine;
+                Log.i(TAG, logLine);
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "icon avoidance failed", t);
+        }
+    }
+
+    private static void restoreAvoidanceHidden(String reason) {
+        if (avoidanceHidden.isEmpty()) return;
+        for (Map.Entry<View, Float> e
+                : new ArrayList<>(avoidanceHidden.entrySet())) {
+            try {
+                if (e.getKey() != null && e.getValue() != null) {
+                    e.getKey().setAlpha(e.getValue());
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        avoidanceHidden.clear();
+        lastAvoidanceLog = "";
+        Log.i(TAG, "icon avoidance restored all reason=" + reason);
+    }
+
+    /** 狀態欄窗口根 view：WindowManagerGlobal 按窗口名找，兜底矮窗口。 */
+    private static List<View> findStatusBarRoots() {
+        List<View> out = new ArrayList<>();
+        try {
+            Class<?> wmgClass = Class.forName("android.view.WindowManagerGlobal");
+            Object wmg = wmgClass.getMethod("getInstance").invoke(null);
+            try {
+                String[] names = (String[]) wmgClass
+                        .getMethod("getViewRootNames").invoke(wmg);
+                Method getRootView = wmgClass.getMethod("getRootView", String.class);
+                if (names != null) {
+                    for (String name : names) {
+                        if (name == null) continue;
+                        String ln = name.toLowerCase();
+                        if (ln.contains("statusbar") || ln.contains("status_bar")) {
+                            try {
+                                Object root = getRootView.invoke(wmg, name);
+                                if (root instanceof View && root != hostView) {
+                                    out.add((View) root);
+                                }
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+            if (out.isEmpty()) {
+                Object roots = wmgClass.getMethod("getRootViews").invoke(wmg);
+                if (roots instanceof List) {
+                    for (Object o : (List<?>) roots) {
+                        if (!(o instanceof View) || o == hostView) continue;
+                        View root = (View) o;
+                        // 狀態欄窗口矮而寬；全屏 shade/鎖屏不掃，避免誤藏。
+                        if (root.getHeight() > 0 && root.getHeight() <= dp(90f)
+                                && root.getWidth() >= dp(200f)) {
+                            out.add(root);
+                        }
+                    }
+                }
+            }
+            if (!avoidanceRootsLogged) {
+                avoidanceRootsLogged = true;
+                StringBuilder sb = new StringBuilder();
+                for (View r : out) {
+                    if (sb.length() > 0) sb.append(',');
+                    sb.append(viewName(r)).append(' ')
+                            .append(r.getWidth()).append('x').append(r.getHeight());
+                }
+                Log.i(TAG, "icon avoidance status roots=[" + sb + "]");
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "icon avoidance find roots failed", t);
+        }
+        return out;
+    }
+
+    /**
+     * 遍歷狀態欄，收集與膠囊相交的圖標單位。
+     * 葉子相交 -> 向上爬到圖標單位（網速容器/電池容器等），
+     * 但不爬進含膠囊外可見葉子的容器（避免連帶藏掉沒被壓的圖標）。
+     */
+    private static void collectAvoidanceUnits(View view, View root, Rect capsule,
+                                              Set<View> desired,
+                                              boolean insideHidden, int depth) {
+        if (view == null || view == hostView || depth > 24) return;
+        if (view.getVisibility() == View.GONE) return;
+        boolean hiddenUnit = avoidanceHidden.containsKey(view);
+        if (view.getVisibility() == View.INVISIBLE && !hiddenUnit && !insideHidden) {
+            return;
+        }
+        if (view.getWidth() == 0 || view.getHeight() == 0) return;
+        Rect bounds = screenBounds(view);
+        // 縱向完全不在膠囊帶內的小容器剪枝（全屏容器不剪，繼續找）
+        if ((bounds.bottom < capsule.top - dp(4f)
+                || bounds.top > capsule.bottom + dp(4f))
+                && view.getHeight() <= dp(120f)) {
+            return;
+        }
+        if (view instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) view;
+            for (int i = 0; i < group.getChildCount(); i++) {
+                collectAvoidanceUnits(group.getChildAt(i), root, capsule,
+                        desired, insideHidden || hiddenUnit, depth + 1);
+            }
+            return;
+        }
+        // 葉子候選：尺寸像圖標、與膠囊相交（哪怕只壓到一點）
+        if (!insideHidden && !hiddenUnit && view.getAlpha() <= 0.05f) return;
+        if (view.getWidth() < dp(6f) || view.getWidth() > dp(140f)) return;
+        if (view.getHeight() < dp(6f) || view.getHeight() > dp(54f)) return;
+        String name = viewName(view).toLowerCase();
+        if (name.contains("background") || name.contains("divider")
+                || name.contains("spacer") || name.contains("placeholder")) {
+            return;
+        }
+        int overlapX = Math.min(bounds.right, capsule.right)
+                - Math.max(bounds.left, capsule.left);
+        int overlapY = Math.min(bounds.bottom, capsule.bottom)
+                - Math.max(bounds.top, capsule.top);
+        if (overlapX <= dp(1f) || overlapY < dp(4f)) return;
+        desired.add(climbToIconUnit(view, root, capsule));
+    }
+
+    /** 葉子向上爬成整組圖標單位（整組藏，不藏一半）。 */
+    private static View climbToIconUnit(View leaf, View root, Rect capsule) {
+        View unit = leaf;
+        Object parent = unit.getParent();
+        while (parent instanceof ViewGroup && parent != root) {
+            View p = (View) parent;
+            if (p.getWidth() > dp(76f) || p.getHeight() > dp(54f)) break;
+            if (p.getWidth() == 0 || p.getHeight() == 0) break;
+            String name = viewName(p).toLowerCase();
+            if (name.contains("background") || name.contains("status_bar")
+                    || name.contains("system_icons")
+                    || name.contains("notification_icon_area")) {
+                break;
+            }
+            // 容器裡有膠囊外完全可見的葉子 -> 爬上去會連帶藏掉它，停。
+            if (containsLeafOutsideCapsule(p, capsule)) break;
+            unit = p;
+            parent = unit.getParent();
+        }
+        return unit;
+    }
+
+    private static boolean containsLeafOutsideCapsule(View view, Rect capsule) {
+        if (view.getVisibility() == View.GONE) return false;
+        if (!(view instanceof ViewGroup)) {
+            if (view.getWidth() < dp(6f) || view.getHeight() < dp(6f)) return false;
+            if (view.getAlpha() <= 0.05f
+                    && !avoidanceHidden.containsKey(view)) return false;
+            Rect b = screenBounds(view);
+            int overlapX = Math.min(b.right, capsule.right)
+                    - Math.max(b.left, capsule.left);
+            int overlapY = Math.min(b.bottom, capsule.bottom)
+                    - Math.max(b.top, capsule.top);
+            return overlapX <= dp(1f) || overlapY < dp(4f);
+        }
+        ViewGroup group = (ViewGroup) view;
+        for (int i = 0; i < group.getChildCount(); i++) {
+            if (containsLeafOutsideCapsule(group.getChildAt(i), capsule)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static Rect screenBounds(View view) {
+        int[] loc = new int[2];
+        view.getLocationOnScreen(loc);
+        return new Rect(loc[0], loc[1],
+                loc[0] + view.getWidth(), loc[1] + view.getHeight());
+    }
+
+    private static String viewName(View view) {
+        try {
+            int id = view.getId();
+            if (id != View.NO_ID) {
+                return view.getResources().getResourceEntryName(id);
+            }
+        } catch (Throwable ignored) {
+        }
+        Object tag = view.getTag();
+        return view.getClass().getSimpleName()
+                + (tag != null ? ":" + tag : "");
+    }
+
     /** 點膠囊展開大卡片 / 點大卡片（控制鍵以外）收起。 */
     private static void setExpanded(boolean value, String reason) {
         if (expanded == value) return;
@@ -566,6 +832,11 @@ public class ModuleEntry implements IXposedHookLoadPackage {
                 hostParams.y = dp(g.holeCenterYDp - s.heightDp(g) / 2f + s.offsetYDp);
             }
             hostWm.updateViewLayout(hostView, hostParams);
+            // 尺寸/位置變了（展開/收起/設置）：佈局落定後重新避讓。
+            Handler h = mainHandler();
+            if (h != null) {
+                h.postDelayed(() -> updateIconAvoidance("layout-changed"), 60L);
+            }
             evaluateVisibility("settings-changed");
             hostView.invalidate();
             Log.i(TAG, "host window updated: w=" + s.widthDp(g) + "dp h=" + s.heightDp(g)
@@ -606,6 +877,7 @@ public class ModuleEntry implements IXposedHookLoadPackage {
             h.postDelayed(pollRunnable, 1000L);
             h.postDelayed(fastForegroundRunnable, 120L);
             h.postDelayed(waveRunnable, 150L);
+            h.postDelayed(avoidanceRunnable, 250L);
         } else {
             Log.w(TAG, "media monitor: main looper not ready, polling not started");
         }
@@ -939,6 +1211,8 @@ public class ModuleEntry implements IXposedHookLoadPackage {
                 hostView.setVisibility(visible ? View.VISIBLE : View.GONE);
                 // 每次重新顯示都置最外層，避免被期間加入的覆蓋窗口蓋住。
                 if (visible) bringHostToFront();
+                // 避讓：顯示即藏被壓圖標整組，隱藏即全部恢復。
+                updateIconAvoidance("visibility-" + visible);
                 Log.i(TAG, "capsule visibility=" + visible + " reason=" + reason
                         + " playing=" + playingPkg + " foreground=" + foregroundPkg
                         + " paused=" + s.paused + " media=" + s.media
