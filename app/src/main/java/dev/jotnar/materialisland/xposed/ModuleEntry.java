@@ -1242,13 +1242,37 @@ public class ModuleEntry implements IXposedHookLoadPackage {
         if (hostView != null) {
             hostView.invalidate();
             if (expanded) {
-                // 卡片從上面滑下來，不從右邊出來。
-                hostView.setTranslationY(-dp(70f));
-                hostView.setAlpha(0f);
-                hostView.animate().translationY(0f).alpha(1f)
-                        .setDuration(320L)
-                        .setInterpolator(new DecelerateInterpolator(1.8f))
-                        .start();
+                // 從膠囊位置正上方展開：窗口矩形由膠囊形變到卡片，
+                // 中心始終對齊屏幕中心，不從右上角下來。
+                hostView.setTranslationY(0f);
+                hostView.setAlpha(1f);
+                try {
+                    Settings s2 = readSettings();
+                    Geometry g2 = computeGeometry(hostContext);
+                    int fromW = dp(s2.widthDp(g2));
+                    int fromH = dp(s2.heightDp(g2));
+                    int fromX = dp(g2.holeCenterXDp + s2.offsetXDp - s2.widthDp(g2) / 2f);
+                    int fromY = dp(g2.holeCenterYDp - s2.heightDp(g2) / 2f + s2.offsetYDp);
+                    int toW = hostParams.width, toH = hostParams.height;
+                    int toX = hostParams.x, toY = hostParams.y;
+                    android.animation.ValueAnimator a =
+                            android.animation.ValueAnimator.ofFloat(0f, 1f);
+                    a.setDuration(340L);
+                    a.setInterpolator(new DecelerateInterpolator(1.8f));
+                    a.addUpdateListener(anim -> {
+                        float t = (Float) anim.getAnimatedValue();
+                        hostParams.width = Math.round(fromW + (toW - fromW) * t);
+                        hostParams.height = Math.round(fromH + (toH - fromH) * t);
+                        hostParams.x = Math.round(fromX + (toX - fromX) * t);
+                        hostParams.y = Math.round(fromY + (toY - fromY) * t);
+                        try { hostWm.updateViewLayout(hostView, hostParams); }
+                        catch (Throwable ignored) {}
+                        hostView.invalidate();
+                    });
+                    a.start();
+                } catch (Throwable t) {
+                    Log.w(TAG, "card morph failed", t);
+                }
             } else {
                 hostView.animate().cancel();
                 hostView.setTranslationY(0f);
