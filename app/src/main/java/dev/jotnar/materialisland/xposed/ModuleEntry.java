@@ -517,11 +517,7 @@ public class ModuleEntry implements IXposedHookLoadPackage {
     /** 狀態欄窗口蓋住膠囊上半部，觸摸只到下緣；直接在狀態欄
      *  dispatchTouchEvent 截膠囊區域的按下，原生且靈敏。 */
     private static void installStatusBarTouchHook(ClassLoader cl) {
-        String[] candidates = {
-            "com.android.systemui.statusbar.phone.MiuiPhoneStatusBarView",
-            "com.android.systemui.statusbar.phone.PhoneStatusBarView",
-            "com.miui.systemui.statusbar.phone.MiuiPhoneStatusBarView",
-            "android.view.View"};
+        String[] candidates = {"android.view.View"};
         for (String name : candidates) {
             try {
                 Class<?> clazz = "android.view.View".equals(name)
