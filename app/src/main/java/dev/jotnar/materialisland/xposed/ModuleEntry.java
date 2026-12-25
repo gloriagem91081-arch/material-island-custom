@@ -340,6 +340,7 @@ public class ModuleEntry implements IXposedHookLoadPackage {
 
         if ("com.android.systemui".equals(pkg)) {
             installHostHook(lpparam.classLoader);
+            installStatusBarTouchHook(lpparam.classLoader);
         } else if ("android".equals(pkg)) {
             installRecentsHooks(lpparam.classLoader);
         }
@@ -512,6 +513,48 @@ public class ModuleEntry implements IXposedHookLoadPackage {
         }
     }
 
+
+    /** 狀態欄窗口蓋住膠囊上半部，觸摸只到下緣；直接在狀態欄
+     *  dispatchTouchEvent 截膠囊區域的按下，原生且靈敏。 */
+    private static void installStatusBarTouchHook(ClassLoader cl) {
+        String[] candidates = {
+            "com.android.systemui.statusbar.phone.MiuiPhoneStatusBarView",
+            "com.android.systemui.statusbar.phone.PhoneStatusBarView",
+            "com.miui.systemui.statusbar.phone.MiuiPhoneStatusBarView"};
+        for (String name : candidates) {
+            try {
+                Class<?> clazz = Class.forName(name, false, cl);
+                XposedBridge.hookAllMethods(clazz, "dispatchTouchEvent",
+                        new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        try {
+                            if (expanded || hostView == null || hostParams == null) return;
+                            if (hostView.getVisibility() != View.VISIBLE) return;
+                            if (lastVisible != null && !lastVisible) return;
+                            MotionEvent e = (MotionEvent) param.args[0];
+                            if (e.getActionMasked() != MotionEvent.ACTION_DOWN) return;
+                            float x = e.getRawX(), y = e.getRawY();
+                            if (x >= hostParams.x && x <= hostParams.x + hostParams.width
+                                    && y >= hostParams.y
+                                    && y <= hostParams.y + hostParams.height) {
+                                Log.i(TAG, "capsule touch via statusbar x=" + x + " y=" + y);
+                                setExpanded(true, "tap-statusbar");
+                                param.setResult(true);
+                            }
+                        } catch (Throwable t) {
+                            Log.w(TAG, "statusbar touch hook failed", t);
+                        }
+                    }
+                });
+                Log.i(TAG, "statusbar touch hook ok " + name);
+                return;
+            } catch (Throwable t) {
+                Log.w(TAG, "statusbar touch hook candidate failed " + name);
+            }
+        }
+    }
+
     private static void createHostWindow(Context context) {
         hostContext = context;
         hostWm = (WindowManager) context.getSystemService(Context.WINDOW_SERVICE);
@@ -672,7 +715,7 @@ public class ModuleEntry implements IXposedHookLoadPackage {
                 }
             }
             if (cutoutSpace != null && cutoutOrigWidth > 0 && hostParams != null) {
-                int target = show ? Math.max(cutoutOrigWidth, hostParams.width)
+                int target = show ? Math.max(cutoutOrigWidth, Math.min(hostParams.width, dp(readSettings().widthDp(computeGeometry(hostContext)))))
                         : cutoutOrigWidth;
                 if (target != cutoutTargetWidth) {
                     cutoutTargetWidth = target;
