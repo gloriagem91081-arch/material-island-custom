@@ -1234,6 +1234,7 @@ public class ModuleEntry implements IXposedHookLoadPackage {
                 && hostParams != null && hostContext != null) {
             // 卡片縮小回膠囊再切換，不從左邊滑回來。
             collapsing = true;
+            setStatusContentsHidden(false);
             try {
                 Settings s2 = readSettings();
                 Geometry g2 = computeGeometry(hostContext);
