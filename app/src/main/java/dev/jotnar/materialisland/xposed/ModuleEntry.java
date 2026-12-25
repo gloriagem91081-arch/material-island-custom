@@ -520,15 +520,19 @@ public class ModuleEntry implements IXposedHookLoadPackage {
         String[] candidates = {
             "com.android.systemui.statusbar.phone.MiuiPhoneStatusBarView",
             "com.android.systemui.statusbar.phone.PhoneStatusBarView",
-            "com.miui.systemui.statusbar.phone.MiuiPhoneStatusBarView"};
+            "com.miui.systemui.statusbar.phone.MiuiPhoneStatusBarView",
+            "android.view.ViewGroup"};
         for (String name : candidates) {
             try {
-                Class<?> clazz = Class.forName(name, false, cl);
+                Class<?> clazz = "android.view.ViewGroup".equals(name)
+                        ? ViewGroup.class : Class.forName(name, false, cl);
                 XposedBridge.hookAllMethods(clazz, "dispatchTouchEvent",
                         new XC_MethodHook() {
                     @Override
                     protected void beforeHookedMethod(MethodHookParam param) {
                         try {
+                            String cn = param.thisObject.getClass().getSimpleName();
+                            if (!cn.contains("StatusBar")) return;
                             if (expanded || hostView == null || hostParams == null) return;
                             if (hostView.getVisibility() != View.VISIBLE) return;
                             if (lastVisible != null && !lastVisible) return;
