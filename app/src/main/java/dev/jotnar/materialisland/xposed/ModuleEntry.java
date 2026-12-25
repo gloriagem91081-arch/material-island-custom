@@ -1275,7 +1275,7 @@ public class ModuleEntry implements IXposedHookLoadPackage {
         Handler h = mainHandler();
         if (h != null) {
             h.removeCallbacks(autoCollapseRunnable);
-            if (expanded) {
+            if (true) { // 窗口恆為卡片尺寸，膠囊居中繪製，形變無窗口切換延遲
                 int secs = readSettings().autoCollapseSeconds;
                 if (secs > 0) h.postDelayed(autoCollapseRunnable, secs * 1000L);
             }
@@ -2293,8 +2293,10 @@ public class ModuleEntry implements IXposedHookLoadPackage {
                 return;
             }
             Settings s = readSettings();
-            float w = getWidth();
-            float h = getHeight();
+            Geometry g = computeGeometry(getContext());
+            float w = dp(s.widthDp(g));
+            float h = dp(s.heightDp(g));
+            canvas.translate((getWidth() - w) / 2f, 0f);
             float radius = h / 2f;
             fill.setColor(s.backgroundBlack ? Color.BLACK : (int) s.customBackground);
             RectF rect = new RectF(0f, 0f, w, h);
