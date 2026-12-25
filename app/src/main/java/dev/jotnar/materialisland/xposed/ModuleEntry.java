@@ -1261,6 +1261,7 @@ public class ModuleEntry implements IXposedHookLoadPackage {
                     @Override public void onAnimationEnd(android.animation.Animator a) {
                         collapsing = false;
                         morphT = 0f;
+                        hostView.invalidate();
                         hostView.setScaleX(1f);
                         hostView.setScaleY(1f);
                         forceCollapse = true;
