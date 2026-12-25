@@ -2295,6 +2295,10 @@ public class ModuleEntry implements IXposedHookLoadPackage {
                             r, r, Path.Direction.CW);
                     canvas.save();
                     canvas.clipPath(clip);
+                    if (morphT < 0.3f) {
+                        canvas.saveLayerAlpha(0f, 0f, hostParams.width,
+                                hostParams.height, (int) (255 * morphT / 0.3f));
+                    }
                     // 內容跟著形變整體縮放，支點屏幕正中心頂部。
                     canvas.scale(w2 / hostParams.width, h2 / hostParams.height,
                             hostParams.width / 2f, 0f);
