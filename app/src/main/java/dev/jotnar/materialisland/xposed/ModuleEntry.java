@@ -1227,6 +1227,7 @@ public class ModuleEntry implements IXposedHookLoadPackage {
     /** 點膠囊展開大卡片 / 點大卡片（控制鍵以外）收起。 */
     private static boolean collapsing;
     private static boolean forceCollapse;
+    private static float morphT = 1f;
     private static void setExpanded(boolean value, String reason) {
         if (expanded == value) return;
         if (!value && expanded && !collapsing && !forceCollapse && hostView != null
@@ -1247,14 +1248,13 @@ public class ModuleEntry implements IXposedHookLoadPackage {
                 va.setInterpolator(new DecelerateInterpolator(1.8f));
                 va.addUpdateListener(anim -> {
                     float t = (Float) anim.getAnimatedValue();
-                    hostView.setPivotX(hostParams.width / 2f);
-                    hostView.setPivotY(0f);
-                    hostView.setScaleX(1f + (sx - 1f) * t);
-                    hostView.setScaleY(1f + (sy - 1f) * t);
+                    morphT = 1f - t;
+                    hostView.invalidate();
                 });
                 va.addListener(new android.animation.AnimatorListenerAdapter() {
                     @Override public void onAnimationEnd(android.animation.Animator a) {
                         collapsing = false;
+                        morphT = 1f;
                         hostView.setScaleX(1f);
                         hostView.setScaleY(1f);
                         forceCollapse = true;
@@ -1293,8 +1293,9 @@ public class ModuleEntry implements IXposedHookLoadPackage {
                     float sy = (float) dp(s2.heightDp(g2)) / hostParams.height;
                     hostView.setPivotX(hostParams.width / 2f);
                     hostView.setPivotY(0f);
-                    hostView.setScaleX(sx);
-                    hostView.setScaleY(sy);
+                    hostView.setScaleX(1f);
+                    hostView.setScaleY(1f);
+                    morphT = 0f;
                     hostView.setAlpha(1f);
                     hostView.setTranslationY(0f);
                     Log.i(TAG, "card scale expand from " + sx + "," + sy);
@@ -1304,10 +1305,8 @@ public class ModuleEntry implements IXposedHookLoadPackage {
                     va.setInterpolator(new DecelerateInterpolator(1.8f));
                     va.addUpdateListener(anim -> {
                         float t = (Float) anim.getAnimatedValue();
-                        hostView.setPivotX(hostParams.width / 2f);
-                        hostView.setPivotY(0f);
-                        hostView.setScaleX(sx + (1f - sx) * t);
-                        hostView.setScaleY(sy + (1f - sy) * t);
+                        morphT = t;
+                        hostView.invalidate();
                     });
                     va.start();
                 } catch (Throwable t) {
@@ -2268,7 +2267,26 @@ public class ModuleEntry implements IXposedHookLoadPackage {
         protected void onDraw(Canvas canvas) {
             super.onDraw(canvas);
             if (expanded) {
-                drawExpanded(canvas);
+                if (morphT < 1f) {
+                    Settings s2 = readSettings();
+                    Geometry g2 = computeGeometry(getContext());
+                    float cw = dp(s2.widthDp(g2));
+                    float ch = dp(s2.heightDp(g2));
+                    float w2 = cw + (getWidth() - cw) * morphT;
+                    float h2 = ch + (getHeight() - ch) * morphT;
+                    float left = (getWidth() - w2) / 2f;
+                    Path clip = new Path();
+                    float r = Math.min(h2 / 2f, dp(s2.expandedCornerDp)
+                            + (h2 / 2f - dp(s2.expandedCornerDp)) * (1f - morphT));
+                    clip.addRoundRect(new RectF(left, 0f, left + w2, h2),
+                            r, r, Path.Direction.CW);
+                    canvas.save();
+                    canvas.clipPath(clip);
+                    drawExpanded(canvas);
+                    canvas.restore();
+                } else {
+                    drawExpanded(canvas);
+                }
                 return;
             }
             Settings s = readSettings();
