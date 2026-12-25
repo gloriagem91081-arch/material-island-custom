@@ -2272,9 +2272,9 @@ public class ModuleEntry implements IXposedHookLoadPackage {
                     Geometry g2 = computeGeometry(getContext());
                     float cw = dp(s2.widthDp(g2));
                     float ch = dp(s2.heightDp(g2));
-                    float w2 = cw + (getWidth() - cw) * morphT;
-                    float h2 = ch + (getHeight() - ch) * morphT;
-                    float left = (getWidth() - w2) / 2f;
+                    float w2 = cw + (hostParams.width - cw) * morphT;
+                    float h2 = ch + (hostParams.height - ch) * morphT;
+                    float left = (hostParams.width - w2) / 2f;
                     Path clip = new Path();
                     float r = Math.min(h2 / 2f, dp(s2.expandedCornerDp)
                             + (h2 / 2f - dp(s2.expandedCornerDp)) * (1f - morphT));
@@ -2283,8 +2283,8 @@ public class ModuleEntry implements IXposedHookLoadPackage {
                     canvas.save();
                     canvas.clipPath(clip);
                     // 內容跟著形變整體縮放，支點屏幕正中心頂部。
-                    canvas.scale(w2 / getWidth(), h2 / getHeight(),
-                            getWidth() / 2f, 0f);
+                    canvas.scale(w2 / hostParams.width, h2 / hostParams.height,
+                            hostParams.width / 2f, 0f);
                     drawExpanded(canvas);
                     canvas.restore();
                 } else {
