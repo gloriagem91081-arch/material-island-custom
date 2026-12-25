@@ -1356,6 +1356,13 @@ public class ModuleEntry implements IXposedHookLoadPackage {
                 hostParams.x = dp(g.holeCenterXDp + s.offsetXDp - s.widthDp(g) / 2f);
                 hostParams.y = dp(g.holeCenterYDp - s.heightDp(g) / 2f + s.offsetYDp);
             }
+            // 膠囊狀態窗口不可觸摸，觸摸穿透給下層應用/通知欄，
+            // 膠囊點擊由狀態欄觸摸判斷；展開後才可觸摸。
+            if (expanded) {
+                hostParams.flags &= ~WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+            } else {
+                hostParams.flags |= WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+            }
             try {
                 if (hostView.getParent() == null) {
                     addHostViewWithFallback();
