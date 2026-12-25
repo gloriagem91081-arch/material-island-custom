@@ -1225,8 +1225,35 @@ public class ModuleEntry implements IXposedHookLoadPackage {
     }
 
     /** 點膠囊展開大卡片 / 點大卡片（控制鍵以外）收起。 */
+    private static boolean collapsing;
     private static void setExpanded(boolean value, String reason) {
         if (expanded == value) return;
+        if (!value && expanded && !collapsing && hostView != null
+                && hostParams != null && hostContext != null) {
+            // 卡片縮小回膠囊再切換，不從左邊滑回來。
+            collapsing = true;
+            try {
+                Settings s2 = readSettings();
+                Geometry g2 = computeGeometry(hostContext);
+                float sx = (float) dp(s2.widthDp(g2)) / hostParams.width;
+                float sy = (float) dp(s2.heightDp(g2)) / hostParams.height;
+                hostView.setPivotX(hostParams.width / 2f);
+                hostView.setPivotY(0f);
+                hostView.animate().scaleX(sx).scaleY(sy)
+                        .setDuration(300L)
+                        .setInterpolator(new DecelerateInterpolator(1.8f))
+                        .withEndAction(() -> {
+                            collapsing = false;
+                            hostView.setScaleX(1f);
+                            hostView.setScaleY(1f);
+                            setExpanded(false, reason);
+                        }).start();
+                return;
+            } catch (Throwable t) {
+                collapsing = false;
+                Log.w(TAG, "card collapse scale failed", t);
+            }
+        }
         expanded = value;
         if (expanded) expandedAtMs = System.currentTimeMillis();
         Log.i(TAG, "capsule expanded=" + expanded + " reason=" + reason);
@@ -1242,36 +1269,25 @@ public class ModuleEntry implements IXposedHookLoadPackage {
         if (hostView != null) {
             hostView.invalidate();
             if (expanded) {
-                // 從膠囊位置正上方展開：窗口矩形由膠囊形變到卡片，
-                // 中心始終對齊屏幕中心，不從右上角下來。
-                hostView.setTranslationY(0f);
-                hostView.setAlpha(1f);
+                // 從膠囊正上方展開：窗口直接是卡片尺寸，視圖以頂部中心
+                // 為支點從膠囊比例縮放長大，不改窗口矩形、不卡幀。
                 try {
                     Settings s2 = readSettings();
                     Geometry g2 = computeGeometry(hostContext);
-                    int fromW = dp(s2.widthDp(g2));
-                    int fromH = dp(s2.heightDp(g2));
-                    int fromX = dp(g2.holeCenterXDp + s2.offsetXDp - s2.widthDp(g2) / 2f);
-                    int fromY = dp(g2.holeCenterYDp - s2.heightDp(g2) / 2f + s2.offsetYDp);
-                    int toW = hostParams.width, toH = hostParams.height;
-                    int toX = hostParams.x, toY = hostParams.y;
-                    android.animation.ValueAnimator a =
-                            android.animation.ValueAnimator.ofFloat(0f, 1f);
-                    a.setDuration(340L);
-                    a.setInterpolator(new DecelerateInterpolator(1.8f));
-                    a.addUpdateListener(anim -> {
-                        float t = (Float) anim.getAnimatedValue();
-                        hostParams.width = Math.round(fromW + (toW - fromW) * t);
-                        hostParams.height = Math.round(fromH + (toH - fromH) * t);
-                        hostParams.x = Math.round(fromX + (toX - fromX) * t);
-                        hostParams.y = Math.round(fromY + (toY - fromY) * t);
-                        try { hostWm.updateViewLayout(hostView, hostParams); }
-                        catch (Throwable ignored) {}
-                        hostView.invalidate();
-                    });
-                    a.start();
+                    float sx = (float) dp(s2.widthDp(g2)) / hostParams.width;
+                    float sy = (float) dp(s2.heightDp(g2)) / hostParams.height;
+                    hostView.setPivotX(hostParams.width / 2f);
+                    hostView.setPivotY(0f);
+                    hostView.setScaleX(sx);
+                    hostView.setScaleY(sy);
+                    hostView.setAlpha(1f);
+                    hostView.setTranslationY(0f);
+                    hostView.animate().scaleX(1f).scaleY(1f)
+                            .setDuration(340L)
+                            .setInterpolator(new DecelerateInterpolator(1.8f))
+                            .start();
                 } catch (Throwable t) {
-                    Log.w(TAG, "card morph failed", t);
+                    Log.w(TAG, "card scale failed", t);
                 }
             } else {
                 hostView.animate().cancel();
