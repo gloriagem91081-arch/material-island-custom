@@ -128,6 +128,7 @@ public class ModuleEntry implements IXposedHookLoadPackage {
     private static String playingTitle;
     private static String playingArtist;
     private static boolean expanded;
+    private static long expandedAtMs;
     private static final Runnable autoCollapseRunnable = () -> {
         if (expanded) setExpanded(false, "auto-collapse");
     };
@@ -1205,6 +1206,7 @@ public class ModuleEntry implements IXposedHookLoadPackage {
     private static void setExpanded(boolean value, String reason) {
         if (expanded == value) return;
         expanded = value;
+        if (expanded) expandedAtMs = System.currentTimeMillis();
         Log.i(TAG, "capsule expanded=" + expanded + " reason=" + reason);
         Handler h = mainHandler();
         if (h != null) {
@@ -2068,7 +2070,9 @@ public class ModuleEntry implements IXposedHookLoadPackage {
             try {
                 switch (e.getActionMasked()) {
                     case MotionEvent.ACTION_OUTSIDE:
-                        if (expanded) setExpanded(false, "outside-touch");
+                        // 展開後抬手會觸發一次 outside，1 秒內忽略防誤收起。
+                        if (expanded && System.currentTimeMillis() - expandedAtMs > 1000L)
+                            setExpanded(false, "outside-touch");
                         return true;
                     case MotionEvent.ACTION_CANCEL:
                     case MotionEvent.ACTION_POINTER_DOWN:
