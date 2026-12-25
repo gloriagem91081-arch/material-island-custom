@@ -1246,6 +1246,8 @@ public class ModuleEntry implements IXposedHookLoadPackage {
                 va.setInterpolator(new DecelerateInterpolator(1.8f));
                 va.addUpdateListener(anim -> {
                     float t = (Float) anim.getAnimatedValue();
+                    hostView.setPivotX(hostView.getWidth() / 2f);
+                    hostView.setPivotY(0f);
                     hostView.setScaleX(1f + (sx - 1f) * t);
                     hostView.setScaleY(1f + (sy - 1f) * t);
                 });
@@ -1299,6 +1301,8 @@ public class ModuleEntry implements IXposedHookLoadPackage {
                     va.setInterpolator(new DecelerateInterpolator(1.8f));
                     va.addUpdateListener(anim -> {
                         float t = (Float) anim.getAnimatedValue();
+                        hostView.setPivotX(hostView.getWidth() / 2f);
+                        hostView.setPivotY(0f);
                         hostView.setScaleX(sx + (1f - sx) * t);
                         hostView.setScaleY(sy + (1f - sy) * t);
                     });
