@@ -1226,9 +1226,10 @@ public class ModuleEntry implements IXposedHookLoadPackage {
 
     /** 點膠囊展開大卡片 / 點大卡片（控制鍵以外）收起。 */
     private static boolean collapsing;
+    private static boolean forceCollapse;
     private static void setExpanded(boolean value, String reason) {
         if (expanded == value) return;
-        if (!value && expanded && !collapsing && hostView != null
+        if (!value && expanded && !collapsing && !forceCollapse && hostView != null
                 && hostParams != null && hostContext != null) {
             // 卡片縮小回膠囊再切換，不從左邊滑回來。
             collapsing = true;
@@ -1256,7 +1257,9 @@ public class ModuleEntry implements IXposedHookLoadPackage {
                         collapsing = false;
                         hostView.setScaleX(1f);
                         hostView.setScaleY(1f);
+                        forceCollapse = true;
                         setExpanded(false, reason);
+                        forceCollapse = false;
                     }
                 });
                 va.start();
