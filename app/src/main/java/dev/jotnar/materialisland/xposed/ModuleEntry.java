@@ -285,6 +285,7 @@ public class ModuleEntry implements IXposedHookLoadPackage {
         float origScaleY;
         Rect origBounds;
         boolean targetHidden;
+        float targetTx;
     }
     private static final Map<View, AvoidState> avoidanceHidden = new WeakHashMap<>();
     private static final long AVOID_ANIM_MS = 300L;
@@ -743,6 +744,22 @@ public class ModuleEntry implements IXposedHookLoadPackage {
                 if (names.length() > 0) names.append(',');
                 names.append(viewName(unit));
             }
+            // SystemUI 會在圖標刷新（網速每秒更新等）時重置 alpha/位移，
+            // 令避讓不到一秒就被沖掉；每輪掃描把仍應隱藏的單位釘回目標值。
+            for (Map.Entry<View, AvoidState> e
+                    : new ArrayList<>(avoidanceHidden.entrySet())) {
+                View unit = e.getKey();
+                AvoidState st = e.getValue();
+                if (unit == null || st == null || !st.targetHidden) continue;
+                if (unit.getAlpha() > 0.05f
+                        || Math.abs(unit.getTranslationX() - st.targetTx) > dp(2f)) {
+                    unit.animate().cancel();
+                    unit.setAlpha(0f);
+                    unit.setTranslationX(st.targetTx);
+                    unit.setScaleX(st.origScaleX * 0.82f);
+                    unit.setScaleY(st.origScaleY * 0.82f);
+                }
+            }
             } finally {
                 scanBoundsCache = null;
             }
@@ -797,6 +814,7 @@ public class ModuleEntry implements IXposedHookLoadPackage {
                         - Math.max(b.left, capsule.left);
                 float shift = Math.min(dp(48f), Math.max(dp(10f), overlap + dp(6f)));
                 float targetTx = st.origTx + (unitCx < capsuleCx ? -shift : shift);
+                st.targetTx = targetTx;
                 unit.animate()
                         .alpha(0f)
                         .translationX(targetTx)
