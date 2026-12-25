@@ -2279,7 +2279,7 @@ public class ModuleEntry implements IXposedHookLoadPackage {
         @Override
         protected void onDraw(Canvas canvas) {
             super.onDraw(canvas);
-            if (expanded) {
+            if (expanded && morphT > 0.01f) {
                 if (morphT < 1f) {
                     Settings s2 = readSettings();
                     Geometry g2 = computeGeometry(getContext());
