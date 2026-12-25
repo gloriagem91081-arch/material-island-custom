@@ -581,8 +581,8 @@ public class ModuleEntry implements IXposedHookLoadPackage {
         if (hostWindowType != 0 && tryAddHostView(hostWindowType)) return;
         int failedCached = hostWindowType;
         hostWindowType = 0;
-        int[] types = {2015 /* SECURE_SYSTEM_OVERLAY, layer 26 */,
-                2008 /* SYSTEM_DIALOG, layer 23 */,
+        int[] types = {2008 /* SYSTEM_DIALOG, layer 23, touchable */,
+                2015 /* SECURE_SYSTEM_OVERLAY, layer 26, system forces NOT_TOUCHABLE */,
                 2014 /* STATUS_BAR_PANEL, layer 19 */,
                 2006 /* SYSTEM_OVERLAY, layer 13 */,
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY /* 2038, layer 12 */};
