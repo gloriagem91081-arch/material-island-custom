@@ -534,9 +534,14 @@ public class ModuleEntry implements IXposedHookLoadPackage {
                             MotionEvent e = (MotionEvent) param.args[0];
                             if (e.getActionMasked() != MotionEvent.ACTION_DOWN) return;
                             float x = e.getRawX(), y = e.getRawY();
-                            if (x >= hostParams.x && x <= hostParams.x + hostParams.width
+                            Settings s2 = readSettings();
+                            Geometry g2 = computeGeometry(hostContext);
+                            int cw = dp(s2.widthDp(g2));
+                            int ch = dp(s2.heightDp(g2));
+                            int cx = hostParams.x + (hostParams.width - cw) / 2;
+                            if (x >= cx && x <= cx + cw
                                     && y >= hostParams.y
-                                    && y <= hostParams.y + hostParams.height) {
+                                    && y <= hostParams.y + ch) {
                                 Log.i(TAG, "capsule touch via statusbar x=" + x + " y=" + y);
                                 setExpanded(true, "tap-statusbar");
                                 param.setResult(true);
