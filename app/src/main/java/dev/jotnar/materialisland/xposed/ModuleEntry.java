@@ -1275,7 +1275,7 @@ public class ModuleEntry implements IXposedHookLoadPackage {
         Handler h = mainHandler();
         if (h != null) {
             h.removeCallbacks(autoCollapseRunnable);
-            if (true) { // 窗口恆為卡片尺寸，膠囊居中繪製，形變無窗口切換延遲
+            if (expanded) {
                 int secs = readSettings().autoCollapseSeconds;
                 if (secs > 0) h.postDelayed(autoCollapseRunnable, secs * 1000L);
             }
@@ -1336,7 +1336,7 @@ public class ModuleEntry implements IXposedHookLoadPackage {
             if (hostView == null || hostWm == null || hostParams == null) return;
             Settings s = readSettings();
             Geometry g = computeGeometry(hostContext);
-            if (expanded) {
+            if (true) { // 窗口恆為卡片尺寸
                 float screenWDp = hostContext.getResources().getDisplayMetrics().widthPixels
                         / hostContext.getResources().getDisplayMetrics().density;
                 // 原版：cardW = 屏寬 - 2*expandedMarginDp（用戶設置 10dp），
