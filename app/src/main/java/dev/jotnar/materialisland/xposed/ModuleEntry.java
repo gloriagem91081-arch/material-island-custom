@@ -743,6 +743,28 @@ public class ModuleEntry implements IXposedHookLoadPackage {
         return null;
     }
 
+
+    private static View statusContents;
+    /** 卡片展開時狀態圖標消失不重疊，收起恢復。 */
+    private static void setStatusContentsHidden(boolean hide) {
+        try {
+            if (statusContents == null || !statusContents.isAttachedToWindow()) {
+                statusContents = null;
+                for (View root : findStatusBarRoots()) {
+                    statusContents = findByName(root, "status_bar_contents");
+                    if (statusContents != null) break;
+                }
+            }
+            if (statusContents != null) {
+                statusContents.animate().alpha(hide ? 0f : 1f)
+                        .setDuration(220L).start();
+                Log.i(TAG, "status contents alpha -> " + (hide ? 0 : 1));
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "status contents hide failed", t);
+        }
+    }
+
     private static void animateCutoutWidth(int target) {
         View v = cutoutSpace;
         if (v == null || v.getLayoutParams() == null) return;
@@ -1217,7 +1239,23 @@ public class ModuleEntry implements IXposedHookLoadPackage {
             }
         }
         applyHostSettings();
-        if (hostView != null) hostView.invalidate();
+        if (hostView != null) {
+            hostView.invalidate();
+            if (expanded) {
+                // 卡片從上面滑下來，不從右邊出來。
+                hostView.setTranslationY(-dp(70f));
+                hostView.setAlpha(0f);
+                hostView.animate().translationY(0f).alpha(1f)
+                        .setDuration(320L)
+                        .setInterpolator(new DecelerateInterpolator(1.8f))
+                        .start();
+            } else {
+                hostView.animate().cancel();
+                hostView.setTranslationY(0f);
+                hostView.setAlpha(1f);
+            }
+        }
+        setStatusContentsHidden(expanded);
     }
 
     /** 控制鍵操作後重置自動收起計時。 */
@@ -2119,7 +2157,22 @@ public class ModuleEntry implements IXposedHookLoadPackage {
                     return;
                 }
             }
-            setExpanded(false, "tap-card");
+            // 點卡片（控制鍵以外）跳轉正在播放的應用前台。
+            try {
+                if (playingPkg != null && hostContext != null) {
+                    Intent launch = hostContext.getPackageManager()
+                            .getLaunchIntentForPackage(playingPkg);
+                    if (launch != null) {
+                        launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                                | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
+                        hostContext.startActivity(launch);
+                        Log.i(TAG, "card tap launch " + playingPkg);
+                    }
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "card tap launch failed", t);
+            }
+            setExpanded(false, "tap-card-launch");
         }
 
         private void mediaControl(int which) {
