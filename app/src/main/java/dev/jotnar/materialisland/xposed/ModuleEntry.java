@@ -1239,15 +1239,25 @@ public class ModuleEntry implements IXposedHookLoadPackage {
                 float sy = (float) dp(s2.heightDp(g2)) / hostParams.height;
                 hostView.setPivotX(hostParams.width / 2f);
                 hostView.setPivotY(0f);
-                hostView.animate().scaleX(sx).scaleY(sy)
-                        .setDuration(300L)
-                        .setInterpolator(new DecelerateInterpolator(1.8f))
-                        .withEndAction(() -> {
-                            collapsing = false;
-                            hostView.setScaleX(1f);
-                            hostView.setScaleY(1f);
-                            setExpanded(false, reason);
-                        }).start();
+                Log.i(TAG, "card scale collapse to " + sx + "," + sy);
+                android.animation.ValueAnimator va =
+                        android.animation.ValueAnimator.ofFloat(0f, 1f);
+                va.setDuration(300L);
+                va.setInterpolator(new DecelerateInterpolator(1.8f));
+                va.addUpdateListener(anim -> {
+                    float t = (Float) anim.getAnimatedValue();
+                    hostView.setScaleX(1f + (sx - 1f) * t);
+                    hostView.setScaleY(1f + (sy - 1f) * t);
+                });
+                va.addListener(new android.animation.AnimatorListenerAdapter() {
+                    @Override public void onAnimationEnd(android.animation.Animator a) {
+                        collapsing = false;
+                        hostView.setScaleX(1f);
+                        hostView.setScaleY(1f);
+                        setExpanded(false, reason);
+                    }
+                });
+                va.start();
                 return;
             } catch (Throwable t) {
                 collapsing = false;
@@ -1282,10 +1292,17 @@ public class ModuleEntry implements IXposedHookLoadPackage {
                     hostView.setScaleY(sy);
                     hostView.setAlpha(1f);
                     hostView.setTranslationY(0f);
-                    hostView.animate().scaleX(1f).scaleY(1f)
-                            .setDuration(340L)
-                            .setInterpolator(new DecelerateInterpolator(1.8f))
-                            .start();
+                    Log.i(TAG, "card scale expand from " + sx + "," + sy);
+                    android.animation.ValueAnimator va =
+                            android.animation.ValueAnimator.ofFloat(0f, 1f);
+                    va.setDuration(340L);
+                    va.setInterpolator(new DecelerateInterpolator(1.8f));
+                    va.addUpdateListener(anim -> {
+                        float t = (Float) anim.getAnimatedValue();
+                        hostView.setScaleX(sx + (1f - sx) * t);
+                        hostView.setScaleY(sy + (1f - sy) * t);
+                    });
+                    va.start();
                 } catch (Throwable t) {
                     Log.w(TAG, "card scale failed", t);
                 }
