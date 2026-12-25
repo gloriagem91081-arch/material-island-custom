@@ -2293,6 +2293,14 @@ public class ModuleEntry implements IXposedHookLoadPackage {
                             + (h2 / 2f - dp(s2.expandedCornerDp)) * (1f - morphT));
                     clip.addRoundRect(new RectF(left, 0f, left + w2, h2),
                             r, r, Path.Direction.CW);
+                    if (morphT < 0.3f) {
+                        // 膠囊黑底同步淡入，與卡片淡出交叉，一步縮成膠囊。
+                        fill.setColor(Color.BLACK);
+                        fill.setAlpha((int) (255 * (1f - morphT / 0.3f)));
+                        canvas.drawRoundRect(new RectF(left, 0f, left + w2, h2),
+                                h2 / 2f, h2 / 2f, fill);
+                        fill.setAlpha(255);
+                    }
                     canvas.save();
                     canvas.clipPath(clip);
                     if (morphT < 0.3f) {
