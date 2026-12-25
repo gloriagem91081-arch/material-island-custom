@@ -290,6 +290,7 @@ public class ModuleEntry implements IXposedHookLoadPackage {
     private static final Map<View, AvoidState> avoidanceHidden = new WeakHashMap<>();
     private static final long AVOID_ANIM_MS = 300L;
     private static String lastAvoidanceLog = "";
+    private static boolean hierarchyDumped;
     private static String lastAvoidanceRootsLog = "";
 
     /** 避讓掃描：250ms 一次，圖標出現/消失/重排後自動跟上。 */
@@ -763,6 +764,10 @@ public class ModuleEntry implements IXposedHookLoadPackage {
             } finally {
                 scanBoundsCache = null;
             }
+            if (!hierarchyDumped) {
+                hierarchyDumped = true;
+                for (View root : findStatusBarRoots()) dumpHierarchy(root, 0);
+            }
             String logLine = "icon avoidance hidden=[" + names + "] capsule="
                     + capsule.left + "," + capsule.top + "-"
                     + capsule.right + "," + capsule.bottom
@@ -853,6 +858,21 @@ public class ModuleEntry implements IXposedHookLoadPackage {
                 }
             } catch (Throwable ignored) {
             }
+        }
+    }
+
+
+    private static void dumpHierarchy(View v, int depth) {
+        if (v == null || depth > 7) return;
+        Rect b = screenBounds(v);
+        StringBuilder ind = new StringBuilder();
+        for (int i = 0; i < depth; i++) ind.append("  ");
+        Log.i(TAG, "hierarchy " + ind + viewName(v) + " "
+                + v.getClass().getSimpleName() + " bounds=" + b.left + "," + b.top
+                + "-" + b.right + "," + b.bottom + " vis=" + v.getVisibility());
+        if (v instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) dumpHierarchy(g.getChildAt(i), depth + 1);
         }
     }
 
