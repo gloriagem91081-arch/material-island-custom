@@ -291,6 +291,9 @@ public class ModuleEntry implements IXposedHookLoadPackage {
     private static final long AVOID_ANIM_MS = 300L;
     private static String lastAvoidanceLog = "";
     private static boolean hierarchyDumped;
+    private static View cutoutSpace;
+    private static int cutoutOrigWidth = -1;
+    private static int cutoutTargetWidth = -1;
     private static String lastAvoidanceRootsLog = "";
 
     /** 避讓掃描：250ms 一次，圖標出現/消失/重排後自動跟上。 */
@@ -648,6 +651,74 @@ public class ModuleEntry implements IXposedHookLoadPackage {
      * 佈局間距不變），不相交/膠囊隱藏時恢復。展開大卡片同理。
      */
     private static void updateIconAvoidance(String reason) {
+        try {
+            // 原生避讓：加寬挖孔佔位，狀態欄自己重新排版讓位，
+            // 不再藏圖標（藏圖標會被刷新沖掉、一閃一閃、間距亂）。
+            restoreAvoidanceHidden("native-spacer");
+            boolean show = hostView != null
+                    && hostView.getVisibility() == View.VISIBLE
+                    && (lastVisible == null || lastVisible);
+            if (cutoutSpace == null || !cutoutSpace.isAttachedToWindow()) {
+                cutoutSpace = null;
+                for (View root : findStatusBarRoots()) {
+                    cutoutSpace = findByName(root, "cutout_space_view");
+                    if (cutoutSpace != null) break;
+                }
+                if (cutoutSpace != null && cutoutOrigWidth < 0) {
+                    cutoutOrigWidth = cutoutSpace.getLayoutParams() != null
+                            ? cutoutSpace.getLayoutParams().width : cutoutSpace.getWidth();
+                    if (cutoutOrigWidth <= 0) cutoutOrigWidth = cutoutSpace.getWidth();
+                    Log.i(TAG, "native spacer found origWidth=" + cutoutOrigWidth);
+                }
+            }
+            if (cutoutSpace != null && cutoutOrigWidth > 0 && hostParams != null) {
+                int target = show ? Math.max(cutoutOrigWidth, hostParams.width)
+                        : cutoutOrigWidth;
+                if (target != cutoutTargetWidth) {
+                    cutoutTargetWidth = target;
+                    animateCutoutWidth(target);
+                    Log.i(TAG, "native spacer width -> " + target + " show=" + show
+                            + " reason=" + reason);
+                }
+            }
+            return;
+        } catch (Throwable t) {
+            Log.w(TAG, "native spacer failed", t);
+            return;
+        }
+    }
+
+    private static View findByName(View v, String name) {
+        if (v == null) return null;
+        if (name.equals(viewName(v))) return v;
+        if (v instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) {
+                View r = findByName(g.getChildAt(i), name);
+                if (r != null) return r;
+            }
+        }
+        return null;
+    }
+
+    private static void animateCutoutWidth(int target) {
+        View v = cutoutSpace;
+        if (v == null || v.getLayoutParams() == null) return;
+        int from = v.getLayoutParams().width > 0
+                ? v.getLayoutParams().width : v.getWidth();
+        android.animation.ValueAnimator a =
+                android.animation.ValueAnimator.ofInt(from, target);
+        a.setDuration(300L);
+        a.setInterpolator(new DecelerateInterpolator(1.6f));
+        a.addUpdateListener(anim -> {
+            if (v.getLayoutParams() == null) return;
+            v.getLayoutParams().width = (Integer) anim.getAnimatedValue();
+            v.requestLayout();
+        });
+        a.start();
+    }
+
+    private static void updateIconAvoidanceLegacy(String reason) {
         try {
             if (hostView == null || hostParams == null) return;
             if (hostView.getVisibility() != View.VISIBLE
@@ -1968,13 +2039,15 @@ public class ModuleEntry implements IXposedHookLoadPackage {
                         downX = e.getX();
                         downY = e.getY();
                         downAt = System.currentTimeMillis();
+                        // 按下即展開，跟手不遲鈍；展開狀態等抬起判控制鍵。
+                        if (!expanded) handleTap(e.getX(), e.getY());
                         return true;
                     case MotionEvent.ACTION_UP:
                         float dx = Math.abs(e.getX() - downX);
                         float dy = Math.abs(e.getY() - downY);
                         if (downAt > 0L && dx < dp(24f) && dy < dp(24f)
                                 && System.currentTimeMillis() - downAt < 600L) {
-                            handleTap(e.getX(), e.getY());
+                            if (expanded) handleTap(e.getX(), e.getY());
                         }
                         return true;
                     default:
