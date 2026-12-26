@@ -1979,7 +1979,7 @@ public class ModuleEntry implements IXposedHookLoadPackage {
             String json = bridgePrefs.getString(KEY_SETTINGS_JSON, null);
             if (json == null) return s;
             s.offsetXDp = floatField(json, "offsetXDp", s.offsetXDp);
-            s.offsetYDp = floatField(json, "offsetYDp", s.offsetYDp) - 3.4f;
+            s.offsetYDp = floatField(json, "offsetYDp", s.offsetYDp) - 1.36f;
             s.pillPaddingDp = floatField(json, "pillPaddingDp", s.pillPaddingDp);
             s.wingDp = floatField(json, "wingDp", s.wingDp);
             s.paused = boolField(json, "paused", s.paused);
