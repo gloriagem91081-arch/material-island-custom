@@ -1354,8 +1354,7 @@ public class ModuleEntry implements IXposedHookLoadPackage {
                 hostParams.width = dp(wDp);
                 hostParams.height = dp(hDp);
                 hostParams.x = dp((screenWDp - wDp) / 2f);
-                hostParams.y = dp(Math.max(8f,
-                        g.holeCenterYDp - s.heightDp(g) / 2f + s.offsetYDp));
+                hostParams.y = dp(g.holeCenterYDp - s.heightDp(g) / 2f + s.offsetYDp);
             } else {
                 hostParams.width = dp(s.widthDp(g));
                 hostParams.height = dp(s.heightDp(g));
