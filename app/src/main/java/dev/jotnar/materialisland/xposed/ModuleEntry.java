@@ -254,7 +254,8 @@ public class ModuleEntry implements IXposedHookLoadPackage {
     private static final Runnable waveRunnable = new Runnable() {
         @Override
         public void run() {
-            if (hostView != null && hostView.getVisibility() == View.VISIBLE) {
+            if (hostView != null && hostView.getVisibility() == View.VISIBLE
+                    && isPlaying(playingController)) {
                 hostView.advanceWave();
                 hostView.invalidate();
             }
