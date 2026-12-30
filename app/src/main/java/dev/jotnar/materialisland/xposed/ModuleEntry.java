@@ -1710,7 +1710,7 @@ public class ModuleEntry implements IXposedHookLoadPackage {
         // 第一輪只認正在播放的會話；展開大卡片時第二輪才接受暫停會話
         // （控制鍵要能繼續播放）。避免暫停會話排在前面時搶走控制權。
         String pkg = pickSession(s, true);
-        if (pkg == null && expanded) pkg = pickSession(s, false);
+        if (pkg == null) pkg = pickSession(s, false);
         if (pkg == null) playingController = null;
         return pkg;
     }
@@ -2373,10 +2373,16 @@ public class ModuleEntry implements IXposedHookLoadPackage {
             float startX = w - dp(12f) - totalW;
             int[] durations = {420, 560, 380, 640, 500};
             long now = System.currentTimeMillis();
+            boolean playing = playingController != null && isPlaying(playingController);
             for (int i = 0; i < 5; i++) {
-                float phase = (now % (durations[i] * 2L)) / (float) durations[i];
-                float tri = phase <= 1f ? phase : 2f - phase;
-                float frac = 0.25f + 0.75f * tri;
+                float frac;
+                if (playing) {
+                    float phase = (now % (durations[i] * 2L)) / (float) durations[i];
+                    float tri = phase <= 1f ? phase : 2f - phase;
+                    frac = 0.25f + 0.75f * tri;
+                } else {
+                    frac = 0.25f;
+                }
                 float bh = vizH * Math.max(0.2f, Math.min(1f, frac));
                 float x = startX + i * (barW + gap);
                 canvas.drawRoundRect(new RectF(x, cy - bh / 2f, x + barW, cy + bh / 2f),
