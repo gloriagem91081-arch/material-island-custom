@@ -1978,7 +1978,7 @@ public class ModuleEntry implements IXposedHookLoadPackage {
             String json = bridgePrefs.getString(KEY_SETTINGS_JSON, null);
             if (json == null) return s;
             s.offsetXDp = floatField(json, "offsetXDp", s.offsetXDp);
-            s.offsetYDp = floatField(json, "offsetYDp", s.offsetYDp) - 1.02f;
+            s.offsetYDp = floatField(json, "offsetYDp", 5.3f) - 1.02f;
             s.pillPaddingDp = floatField(json, "pillPaddingDp", s.pillPaddingDp);
             s.wingDp = floatField(json, "wingDp", s.wingDp);
             s.paused = boolField(json, "paused", s.paused);
@@ -2119,9 +2119,9 @@ public class ModuleEntry implements IXposedHookLoadPackage {
 
     private static final class Settings {
         float offsetXDp = 0f;
-        float offsetYDp = 0f;
-        float pillPaddingDp = 5f;
-        float wingDp = 68f;
+        float offsetYDp = 4.28f; // 定版默認：備份 5.3 - 1.02 修正，prefs 未讀到時也不偏
+        float pillPaddingDp = 3.96f; // 定版默認
+        float wingDp = 36.4f; // 定版默認
         boolean paused = false;
         boolean media = true;
         boolean hideMediaWhenAppOpen = true;
